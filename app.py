@@ -1183,6 +1183,8 @@ def perspective(item: dict, role: str):
     """Combined view for one item and one role: list of (source_name, guidance, stages, playbook_or_None)."""
     is_tender = item.get("type") == "RFP / Tender"
     pbs = match_playbooks(item.get("title", ""), item.get("summary", ""), item.get("sectors"), max_n=1 if is_tender else 2)
+    if not pbs and "Data Center" in (item.get("sectors") or []):   # campus/load stories -> large-load playbook
+        pbs = [pb for pb in PLAYBOOKS if pb["id"] == "large_load"]
     out = []
     if is_tender:                      # a tender is first an opportunity, then a set of rules to design to
         gen = GENERIC["RFP / Tender"]
@@ -1891,6 +1893,28 @@ section[data-testid="stSidebar"] .stButton button {{ border-radius:10px; border:
 .smx .st {{ background:#FFF6F4; border:1px solid #F6C7C2; border-radius:8px; padding:6px 8px; margin-bottom:6px; color:{INK}; line-height:1.4; }}
 .smx .na {{ color:#C9C6C0; }}
 .smx .pbn b {{ color:{INK}; font-size:13.5px; }}
+/* ===== technology filter bar + view-as ===== */
+.st-key-techbar {{ background:#fff; border:1px solid {LINE}; border-radius:14px; padding:8px 12px; }}
+.st-key-techbar [role="radiogroup"] {{ display:flex; flex-wrap:wrap; gap:6px; }}
+.st-key-techbar label {{ margin:0 !important; padding:8px 14px !important; border-radius:10px; background:{CANVAS}; border:1px solid transparent; cursor:pointer; }}
+.st-key-techbar label > div:first-child {{ display:none !important; }}
+.st-key-techbar label p {{ font-size:14px !important; font-weight:600 !important; color:{TEXT} !important; white-space:nowrap; }}
+.st-key-techbar label:hover {{ border-color:#F6C7C2; }}
+.st-key-techbar label:has(input:checked) {{ background: linear-gradient(135deg, {ORANGE}, {RED}); box-shadow:0 6px 14px -8px rgba(229,55,43,.7); }}
+.st-key-techbar label:has(input:checked) p {{ color:#fff !important; }}
+.st-key-techbar [data-baseweb="select"] > div {{ border-radius:10px; background:{INK}; border:none; min-height:42px; }}
+.st-key-techbar [data-baseweb="select"] div, .st-key-techbar [data-baseweb="select"] span {{ color:#fff !important; font-weight:600; }}
+.st-key-techbar [data-baseweb="select"] svg {{ fill:#fff; }}
+/* ===== inline action box (every table row) ===== */
+.abox {{ margin-top:10px; background:#FFF8F6; border:1px solid #F8D5CF; border-left:4px solid {RED}; border-radius:10px; padding:10px 12px; }}
+.ab-h {{ font-size:11.5px; font-weight:800; letter-spacing:.07em; text-transform:uppercase; color:{DARK_RED}; display:flex; align-items:center; gap:8px; }}
+.ab-imp {{ font-size:13.5px; color:{INK}; margin-top:6px; line-height:1.45; }}
+.ab-row {{ margin-top:8px; }}
+.ab-row b {{ font-size:12.5px; color:{INK}; margin-right:6px; }}
+.ab-row ul {{ margin:4px 0 0 0; padding-left:18px; }}
+.ab-row li {{ font-size:13px; color:{TEXT}; margin:2px 0; line-height:1.4; }}
+.schip {{ display:inline-block; font-size:11px; font-weight:700; color:{RED}; background:#fff; border:1px solid #F6C7C2; border-radius:6px;
+  padding:1px 7px; margin-right:4px; cursor:help; }}
 /* ===== plotly cards ===== */
 div[data-testid="stPlotlyChart"] {{ background:#fff; border:1px solid {LINE}; border-radius:16px; padding:8px; }}
 /* ===== newspaper preview ===== */
@@ -2088,14 +2112,6 @@ with st.sidebar:
                       format_func=lambda k: f"{k}  {win_count(WINDOWS[k])}")
     base_w = df_all[df_all["published"] >= now - pd.Timedelta(days=WINDOWS[window])] if not df_all.empty else df_all
 
-    def tech_n(t):
-        return len(base_w) if t == "All technologies" else int(base_w["sectors"].apply(lambda v: t in v).sum()) \
-            if not base_w.empty else 0
-
-    st.markdown('<div class="sec">Technology</div>', unsafe_allow_html=True)
-    tech = st.radio("Technology", ["All technologies"] + TECHS, label_visibility="collapsed",
-                    format_func=lambda t: f"{t}  {tech_n(t)}")
-
     st.markdown('<div class="sec">Markets</div>', unsafe_allow_html=True)
     all_regions = sorted({r for v in df_all.get("regions", []) for r in v}) if not df_all.empty else []
     regions = st.multiselect("Region", all_regions, placeholder="All regions")
@@ -2129,10 +2145,6 @@ with st.container(key="appbar"):
                            format_func=lambda c: f"🌍  All countries · {int(ccount.sum())}" if c == ALL_C
                            else f"{flag(c)}  {c} · {int(ccount.get(c, 0))}")
     status = None
-    intel_tech = "All tech"
-    if page == "Stakeholder Intel":
-        intel_tech = a3.radio("Technology focus", ["All tech", "Solar", "BESS", "Wind", "Data Center"], horizontal=True,
-                              label_visibility="collapsed", key="intel_tech")
     if page == "RFPs & Tenders":
         status = a3.radio("Status", ["Open", "Closing ≤14d", "Closed", "All"], horizontal=True,
                           label_visibility="collapsed", key="status")
@@ -2140,11 +2152,29 @@ with st.container(key="appbar"):
     report_slot = a6.empty()
 country = None if country == ALL_C else country
 
+ALL_T = "All technologies"
+TECH_ICON = {ALL_T: "◎", "Solar": "☀️", "BESS": "🔋", "Wind": "🌬️", "Data Center": "🖥️", "Grid": "⚡", "Hydrogen": "💧"}
+tpool = cpool if not country or cpool.empty else cpool[cpool["countries"].apply(lambda v: country in v)]
+
+
+def tech_n(t):
+    if tpool.empty:
+        return 0
+    return len(tpool) if t == ALL_T else int(tpool["sectors"].apply(lambda v: t in v).sum())
+
+
+with st.container(key="techbar"):
+    t1, t2 = st.columns([4.3, 1.35], vertical_alignment="center")
+    tech = t1.radio("Technology", [ALL_T] + TECHS, horizontal=True, label_visibility="collapsed", key="tech",
+                    format_func=lambda t: f"{TECH_ICON[t]}  {'All' if t == ALL_T else t} · {tech_n(t)}")
+    viewas = t2.selectbox("View as", list(ROLES), key="viewas", label_visibility="collapsed",
+                          format_func=lambda r: f"👁  View as: {ROLES[r][0]}")
+
 
 # ================================================================== filtering
 df = base_w.copy()
 if not df.empty:
-    if tech != "All technologies":
+    if tech != ALL_T:
         df = df[df["sectors"].apply(lambda v: tech in v)]
     if regions:
         df = df[df["regions"].apply(lambda v: has_any(v, regions))]
@@ -2252,6 +2282,29 @@ def tags(r):
     return t
 
 
+SEV_C = {"High": RED, "Medium": "#F59E0B", "Low": "#A8A29E"}
+
+
+def action_box(r):
+    """What this headline means for the selected perspective: impact, top actions, design stages."""
+    views = perspective({"title": r["title"], "summary": r["summary"], "type": r["type"], "sectors": r["sectors"]}, viewas)
+    sev = severity_of(views)
+    if not any(v[3] for v in views) and sev == "Low":
+        return ""
+    rows_html = ""
+    for name, g, stages, pb in views:
+        acts = [a for a in g["actions"] if a and a != "-"][:3]
+        chips = ""
+        if viewas == "engineering":
+            chips = "".join(f'<span class="schip" title="{esc(" · ".join(stages[s_]))}">{s_.split()[0]}</span>'
+                            for s_ in STAGES if stages.get(s_))
+        rows_html += (f'<div class="ab-row"><b>{esc(pb["short"] if pb else name)}</b>{chips}'
+                      f'<ul>{"".join(f"<li>{esc(a)}</li>" for a in acts)}</ul></div>')
+    return (f'<div class="abox"><div class="ab-h">🛠 {esc(ROLES[viewas][0])} · actions'
+            f'<span class="sev" style="background:{SEV_C[sev]}">{sev}</span></div>'
+            f'<div class="ab-imp">{esc(views[0][1]["impact"])}</div>{rows_html}</div>')
+
+
 def news_table(frame, key, mode="news"):
     if frame.empty:
         st.info("Nothing matches these filters. Widen the timing or clear a filter in **Refine results**.")
@@ -2273,7 +2326,7 @@ def news_table(frame, key, mode="news"):
         summ = f'<div class="sum">{esc(trim(r["summary"], 230))}</div>' if isinstance(r["summary"], str) and r["summary"] \
             and r["summary"][:40].lower() != r["title"][:40].lower() else ""
         title = (f'<a class="tt" href="{esc(r["link"])}" target="_blank">{esc(r["title"])}</a>{new}'
-                 f'<div class="sm">{w}{esc(str(r["publisher"]))} · {ago(r["published"])}</div>{summ}')
+                 f'<div class="sm">{w}{esc(str(r["publisher"]))} · {ago(r["published"])}</div>{summ}{action_box(r)}')
         market = esc(", ".join(r["countries"][:3]))
         if mode == "rfp":
             if pd.notna(r["deadline"]):
@@ -2355,6 +2408,8 @@ def topup_pool(days=30):
     if df_all.empty:
         return df_all
     recent = df_all[df_all["published"] >= now - pd.Timedelta(days=days)]
+    if tech != ALL_T:
+        recent = recent[recent["sectors"].apply(lambda v: tech in v)]
     if not country and not regions:
         return recent.head(300).assign(_global=False)
     local = recent[recent["countries"].apply(lambda v: country in v)] if country else \
@@ -2368,7 +2423,7 @@ def report(frame, section):
     if frame is None or frame.empty:
         return
     where = f"{country} edition" if country else (" / ".join(regions) + " edition" if regions else "Global edition")
-    extra = f" · {tech}" if tech != "All technologies" else ""
+    extra = f" · {tech}" if tech != ALL_T else ""
     edition = f"{where} · {section}{extra} · {window}"
     pool = topup_pool()
     pdf = _report_pdf(tuple(frame["id"]), tuple(pool["id"].head(150)), edition, f"{section} report",
@@ -2506,12 +2561,9 @@ elif page in ("Regulation", "Deals & PPAs"):
 
 elif page == "Stakeholder Intel":
     SEV_COL = {"High": RED, "Medium": "#F59E0B", "Low": "#A8A29E"}
-    role_keys = list(ROLES)
-    with st.container(key="rolebar"):
-        role = st.radio("Perspective", role_keys, index=0, horizontal=True, label_visibility="collapsed", key="role",
-                        format_func=lambda r: ROLES[r][0])
+    role = viewas                       # perspective comes from the "View as" selector in the filter bar
     rname, rdesc = ROLES[role]
-    frame = df if intel_tech == "All tech" or df.empty else df[df["sectors"].apply(lambda v: intel_tech in v)]
+    frame = df
 
     @st.cache_data(ttl=REFRESH_SEC, show_spinner=False, max_entries=64)
     def analyse(ids: tuple, role: str, _frame):
@@ -2671,7 +2723,7 @@ elif page == "Stakeholder Intel":
     # ---- playbook library
     with st.expander(f"Playbook library: all {len(PLAYBOOKS)} rules and market signals tracked, from the {rname.lower()} view"):
         for pb in PLAYBOOKS:
-            if intel_tech != "All tech" and intel_tech not in pb["sectors"]:
+            if tech != ALL_T and tech not in pb["sectors"]:
                 continue
             g = pb["roles"][role]
             acts = "".join(f"<li>{esc(a)}</li>" for a in g["actions"] if a != "-")
@@ -2772,6 +2824,8 @@ elif page == "Newspaper":
     per_section = e3.slider("Max stories per section", 4, 30, 15)
     paper_df = df_all[df_all["published"] >= now - pd.Timedelta(days=PERIODS[period])] if not df_all.empty else df_all
     sel = EDITIONS[edition]
+    if tech != ALL_T and not paper_df.empty:
+        paper_df = paper_df[paper_df["sectors"].apply(lambda v: tech in v)]
     if sel and not paper_df.empty:
         if isinstance(sel, tuple):
             paper_df = paper_df[paper_df["countries"].apply(lambda v: sel[1] in v)]
@@ -2787,6 +2841,8 @@ elif page == "Newspaper":
     else:
         with st.spinner("Typesetting today's edition…"):
             recent = df_all[df_all["published"] >= now - pd.Timedelta(days=30)]
+            if tech != ALL_T:
+                recent = recent[recent["sectors"].apply(lambda v: tech in v)]
             if sel and isinstance(sel, tuple):
                 local = recent[recent["countries"].apply(lambda v: sel[1] in v)]
             elif sel:
@@ -2796,7 +2852,8 @@ elif page == "Newspaper":
             rest = recent[~recent["id"].isin(local["id"])]
             pool = pd.concat([local.head(200).assign(_global=False), rest.head(150).assign(_global=True)],
                              ignore_index=True)
-            pdf = make_pdf(tuple(paper_df["id"]), tuple(pool["id"].head(150)), edition, per_section,
+            pdf = make_pdf(tuple(paper_df["id"]), tuple(pool["id"].head(150)),
+                           edition + (f" · {tech}" if tech != ALL_T else ""), per_section,
                            tz_for(sel[1] if isinstance(sel, tuple) else None, edition), paper_df, pool)
         e4.download_button("⤓  Download today's edition (PDF)", pdf, type="primary", use_container_width=True,
                            file_name=f"{BRAND}_Energy_Daily_{edition.split()[0]}_{datetime.now():%Y-%m-%d}.pdf",
