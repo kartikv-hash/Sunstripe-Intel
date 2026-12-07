@@ -572,6 +572,297 @@ def save_archive(df: pd.DataFrame) -> None:
     _serialise(df.drop(columns=["deadline"], errors="ignore")).to_csv(ARCHIVE, index=False, compression="gzip")
 
 # ======================================================================
+# core/rfp.py
+# ======================================================================
+# RFP / tender intelligence: what each stakeholder does at each phase of a procurement.
+#
+# Six procurement archetypes, each with a process summary and, for every stakeholder, the meaning of the tender,
+# actions per lifecycle phase, deliverables, and the bid risks to watch. Built from published RFP documents and
+# industry practice (utility all-source RFPs with independent evaluators, SECI/NTPC tariff-based RfS, storage tenders
+# with RTE/availability guarantees, UK CfD allocation rounds, hyperscaler 24/7 clean PPAs, EPC tenders).
+# Orientation only: always read the specific RfS/RFP, its amendments and clarifications.
+import re
+
+PHASES = ["Issued / pre-bid", "Bid preparation", "Submission & evaluation", "Award & contracting", "NTP & delivery"]
+PHASE_SHORT = ["Pre-bid", "Bid prep", "Evaluation", "Award", "Delivery"]
+
+
+def P(sev, means, phases, deliver, watch):
+    return {"severity": sev, "means": means, "phases": phases, "deliver": deliver, "watch": watch}
+
+
+RFP_TYPES = [
+    # =================================================================== India tariff-based RfS
+    {
+        "id": "india_rfs", "name": "India tariff-based RfS (SECI / NTPC / NHPC / SJVN / state DISCOMs)", "short": "India RfS",
+        "pattern": r"\bseci\b|\bntpc\b|\bnhpc\b|\bsjvn\b|\bngel\b|guvnl|msedcl|ruvnl|\brfs\b|request for selection|e-?reverse auction|"
+                   r"tariff[- ]based competitive|\bfdre\b|\brtc\b|round[- ]the[- ]clock|assured peak|\bists\b|\bdiscoms?\b",
+        "what": "RfS published on the e-tender portal; pre-bid meeting and clarifications/amendments; bids with EMD (bank "
+                "guarantee / POI / surety bond); techno-commercial opening; e-reverse auction among eligible bidders; Letter of "
+                "Award; PPA/PSA signing and performance bank guarantee. Land and ISTS connectivity (under GNA) are usually in the "
+                "developer's scope.",
+        "roles": {
+            "engineering": P("High", "Bidders need fast, defensible hybrid sizing and yield to price an e-RA they may have to undercut; "
+                             "winners then need full design to meet tight SCOD and connectivity milestones.",
+                             {"Issued / pre-bid": ["Read RfS/PPA technical schedules; list design-driving clauses (CUF, availability, peak windows, ESS share)",
+                                                   "Raise technical queries for the pre-bid meeting"],
+                              "Bid preparation": ["Hourly solar/wind/BESS sizing against CUF/peak/availability obligations (P50/P90)",
+                                                  "Connectivity screen: substation bay availability and GNA quantum",
+                                                  "Bid-stage capex/opex estimate and BESS augmentation plan"],
+                              "Submission & evaluation": ["Re-run sizing at e-RA price floors; sensitivity on shortfall penalties"],
+                              "Award & contracting": ["30% design and connectivity application data on LoA", "Owner's-engineer scope for EPC tender"],
+                              "NTP & delivery": ["60/90/IFC packages to SCOD; CEA compliance studies; commissioning support"]},
+                             ["Hybrid sizing report", "Energy yield (P50/P75/P90)", "Single-line & layout concept", "Capex/BoQ estimate"],
+                             ["ALMM/DCR applicability", "Shortfall-penalty exposure from under-sizing", "Connectivity timelines vs SCOD"]),
+            "developer": P("High", "A long-term PPA opportunity decided largely on lowest tariff in the e-reverse auction.",
+                           {"Issued / pre-bid": ["Bid/no-bid: land, connectivity, capital, partners", "Attend pre-bid meeting; submit queries"],
+                            "Bid preparation": ["Arrange EMD instrument", "Lock EPC/module/BESS indicative prices and validity", "Set walk-away tariff"],
+                            "Submission & evaluation": ["Submit techno-commercial bid on time", "Run e-RA strategy within walk-away tariff"],
+                            "Award & contracting": ["Accept LoA; sign PPA; furnish performance bank guarantee", "Apply for connectivity; secure land"],
+                            "NTP & delivery": ["Financial closure; award EPC; track SCOD and penalty milestones"]},
+                           ["EMD", "Techno-commercial bid", "e-RA bids", "PBG after award"],
+                           ["Tariff too low to finance", "Land/connectivity slippage", "Module/cell price moves after bid"]),
+            "epc": P("Medium", "Winning developers will tender EPC quickly; bidders want firm indicative prices now.",
+                     {"Bid preparation": ["Give bidders indicative EPC pricing with validity and indexation"],
+                      "Award & contracting": ["Bid on EPC tender from LoA holders; align schedule with SCOD"],
+                      "NTP & delivery": ["Plan land, pooling and transmission interfaces; procurement to ALMM rules"]},
+                     ["Indicative EPC price & schedule", "EPC proposal"], ["Price validity vs equipment volatility", "LDs tied to SCOD"]),
+            "utility": P("High", "Procurer/intermediary obligations: bid process, PSA back-to-back with DISCOMs, payment security.",
+                         {"Issued / pre-bid": ["Respond to pre-bid queries; issue amendments"], "Submission & evaluation": ["Evaluate; run e-RA"],
+                          "Award & contracting": ["Issue LoA; sign PPA/PSA; tariff adoption"], "NTP & delivery": ["Plan scheduling/forecasting of new RE"]},
+                         ["Amendments & clarifications", "LoA", "PPA/PSA"], ["Unsigned PSAs leaving awarded capacity stranded"]),
+            "investor": P("Medium", "Pipeline of contracted assets; underwriting depends on discovered tariff and penalty regime.",
+                          {"Bid preparation": ["Indicative debt terms to bidders"], "Award & contracting": ["Lender diligence on PPA, connectivity, sizing"],
+                           "NTP & delivery": ["Financial close; monitor construction milestones"]},
+                          ["Term sheet", "Due diligence scope"], ["Aggressive tariffs", "PSA signing risk", "Curtailment and DSM"]),
+            "oem": P("High", "Demand signal for modules (ALMM), inverters, BESS and turbines with delivery to SCOD.",
+                     {"Bid preparation": ["Quote bidders with validity and delivery slots"], "Award & contracting": ["Convert quotes to supply contracts"],
+                      "NTP & delivery": ["Deliver to schedule; provide models/test certificates"]},
+                     ["Price & delivery quote", "Datasheets & certifications"], ["ALMM listing", "Capacity allocation across many winners"]),
+            "largeload": P("Low", "Indirect: adds RE supply; RTC/FDRE products suit round-the-clock loads.",
+                           {"Award & contracting": ["Track winners as potential open-access/captive partners"]}, [], []),
+            "owner": P("Low", "Peer pricing benchmark; possible bids from existing sites or repowering.",
+                       {"Bid preparation": ["Assess bidding spare land/connectivity at operating sites"]}, [], []),
+        },
+        "stages": {"10% Concept": ["Bid-stage hybrid sizing, yield and capex"], "30% Preliminary": ["Post-LoA design basis & connectivity data"],
+                   "60% Detailed": ["Detailed design & CEA studies"], "90% Pre-final": ["Final settings & SCADA"], "IFC": ["Construction packages to SCOD"]},
+    },
+    # =================================================================== BESS tenders
+    {
+        "id": "bess_tender", "name": "Battery storage tender (capacity / BESPA / VGF / tolling)", "short": "Storage tender",
+        "pattern": r"(battery|bess|energy storage|storage)\b.{0,60}(tender|rfp|rfs|auction|bids?|procure)|(tender|rfp|rfs|auction|bids?)\b.{0,60}(battery|bess|energy storage|\bmwh\b)|\bbespa\b|viability gap|\bvgf\b|\bmacse\b|long[- ]duration",
+        "what": "Storage tenders pay for available capacity/energy and set performance guarantees: minimum round-trip efficiency "
+                "(often 80-86%), availability (often 95-99%), degradation and augmentation over the term; dispatch is frequently "
+                "controlled by the procurer or SLDC. Some require PSS/E and PSCAD models with the bid.",
+        "roles": {
+            "engineering": P("High", "BESS sizing is a guarantee problem: usable energy at end of term, RTE at the metering point and "
+                             "availability under someone else's dispatch.",
+                             {"Issued / pre-bid": ["Extract metering point, RTE definition (aux included?), availability formula, cycles/day"],
+                                 "Bid preparation": ["Size BoL capacity + augmentation schedule to meet end-of-term energy",
+                                                         "RTE budget: PCS, transformer, aux/HVAC losses at the POI",
+                                                         "Prepare PSS/E + PSCAD models if required; fire-safety concept (NFPA 855/UL 9540A)"],
+                                 "Award & contracting": ["30% design: layout, MV/HV, HVAC, EMS/SCADA interfaces"],
+                                 "NTP & delivery": ["60/90/IFC; capacity and RTE acceptance test procedures"]},
+                             ["Sizing & augmentation model", "RTE/aux loss budget", "Grid models", "Fire-safety concept"],
+                             ["RTE definition at POI incl. auxiliaries", "Degradation under procurer-controlled cycling", "Thermal design for hot climates"]),
+            "developer": P("High", "Revenue is capacity/availability-based; penalties for low RTE or availability erode cash flow.",
+                           {"Bid preparation": ["Model degradation, augmentation and penalties into the bid price", "Secure integrator warranty matching tender guarantees"],
+                            "Submission & evaluation": ["Bid tariff with back-to-back guarantees from integrator"],
+                            "Award & contracting": ["Negotiate availability carve-outs (scheduled outages, grid events)"],
+                            "NTP & delivery": ["Plan augmentation procurement windows"]},
+                           ["Bid price", "Guarantee structure", "Augmentation plan"], ["Guarantees not back-to-back with OEM", "Dispatch outside your control"]),
+            "epc": P("Medium", "Integration, HVAC, fire systems and testing drive cost and schedule.",
+                     {"Bid preparation": ["Price BoP and integration; define test regime"], "NTP & delivery": ["Commission to capacity/RTE tests; fire-system acceptance with AHJ"]},
+                     ["BoP price", "Test procedures"], ["Acceptance test definitions", "Long-lead transformers"]),
+            "utility": P("High", "Adds firm/flexible capacity; utility sets guarantee definitions and dispatch rules.",
+                         {"Issued / pre-bid": ["Define RTE/availability metrics and test methods clearly"], "Award & contracting": ["Agree dispatch and data interfaces"]},
+                         ["Technical specification", "BESPA"], ["Ambiguous metrics lead to disputes"]),
+            "investor": P("High", "Cash flows depend on guarantees surviving automated deductions over the term.",
+                          {"Bid preparation": ["Stress-test penalties and augmentation capex"], "Award & contracting": ["Diligence warranty wrap and degradation model"]},
+                          ["Base case & downside model"], ["Augmentation cost forecasts", "Warranty limits"]),
+            "oem": P("High", "Integrators must guarantee capacity, RTE and degradation for the contract term.",
+                     {"Bid preparation": ["Provide degradation curves, RTE vs C-rate, augmentation pricing"], "NTP & delivery": ["Deliver UL 9540A data; long-term service agreement"]},
+                     ["Warranty & LTSA terms", "Product data"], ["Guaranteeing RTE at the POI rather than at the DC block"]),
+            "largeload": P("Medium", "Storage tenders shape firm capacity near load centres; useful for flexible data-center load strategies.",
+                           {"Award & contracting": ["Explore co-located storage and demand-flex partnerships"]}, [], []),
+            "owner": P("Medium", "Storage additions at existing sites can be bid using spare POI capacity.",
+                       {"Bid preparation": ["Screen fleet for storage additions; check surplus interconnection rules"]}, [], []),
+        },
+        "stages": {"10% Concept": ["BESS sizing, augmentation & RTE budget"], "30% Preliminary": ["Layout, HVAC & fire concept; EMS interfaces"],
+                   "60% Detailed": ["Protection, controls, grid models"], "90% Pre-final": ["Acceptance test plan"], "IFC": ["Construction & fire-system drawings"]},
+    },
+    # =================================================================== US utility RFPs
+    {
+        "id": "us_utility_rfp", "name": "Utility / government RFP (all-source, IRP-driven, capacity schemes)", "short": "Utility / govt RFP",
+        "pattern": r"all[- ]source|request for proposals?|\brfp\b|\birp\b|solicitation|build[- ]transfer|\bbta\b|tolling agreement|"
+                   r"(utility|electric|power|energy).{0,40}(seeks|issues|launches|opens).{0,40}(proposals|rfp|bids)",
+        "what": "Utilities (and government schemes) procure resources identified in their resource plans. RFPs set threshold criteria (size, COD, site control, "
+                "interconnection status), credit and security requirements, and price and non-price evaluation; an independent "
+                "evaluator often oversees the process. Bids are screened, shortlisted, sometimes asked for a best-and-final offer, "
+                "then contracts are negotiated and approved by the state commission.",
+        "roles": {
+            "engineering": P("High", "Shortlisting turns on deliverability: interconnection status, energy profiles and credible schedules.",
+                             {"Issued / pre-bid": ["Map RFP threshold criteria to client sites (site control, queue position, COD)"],
+                              "Bid preparation": ["Energy yield with 12x24 profiles; BESS dispatch and capacity accreditation",
+                                                  "Interconnection status memo: study results, network upgrades, in-service dates",
+                                                  "Bid-grade design, schedule and cost estimate; due-diligence package"],
+                              "Submission & evaluation": ["Answer evaluator clarifications; update profiles for BAFO"],
+                              "Award & contracting": ["Technical exhibits for PPA/BTA; 30% design"],
+                              "NTP & delivery": ["60/90/IFC; witness testing for COD/capacity tests"]},
+                             ["12x24 energy profile", "Interconnection memo", "Schedule & cost estimate", "Technical exhibits"],
+                             ["Queue position / study maturity vs COD", "Network upgrade cost and timing", "Material modification risk"]),
+            "developer": P("High", "Contracted offtake with a creditworthy utility; competition decided on price plus viability.",
+                           {"Issued / pre-bid": ["Register; attend bidders' conference; screen against threshold criteria"],
+                            "Bid preparation": ["Price PPA/tolling/BTA options; post bid fees and plan development security",
+                                                "Line up EPC and major-equipment quotes and procurement dates"],
+                            "Submission & evaluation": ["Respond to clarifications; sharpen BAFO if shortlisted"],
+                            "Award & contracting": ["Negotiate PPA; post security; support commission approval"],
+                            "NTP & delivery": ["Hit financing, NTP and COD milestones"]},
+                           ["Proposal & offer forms", "Development/operational security", "Due-diligence responses"],
+                           ["Bidding below deliverable cost", "Interconnection cost surprises", "Security forfeited on delay"]),
+            "epc": P("Medium", "Bidders and utilities (for BTAs) need firm EPC pricing and schedule.",
+                     {"Bid preparation": ["Provide budgetary/firm pricing and schedule to bidders"], "Award & contracting": ["Negotiate EPC/BTA terms"],
+                      "NTP & delivery": ["Execute to guaranteed COD; capacity testing"]},
+                     ["EPC proposal", "Schedule"], ["Price validity", "BTA performance tests"]),
+            "utility": P("High", "Executes IRP needs under commission oversight.",
+                         {"Issued / pre-bid": ["Finalize evaluation methodology with the independent evaluator"],
+                          "Submission & evaluation": ["Threshold screen, price/non-price scoring, portfolio modelling, shortlist"],
+                          "Award & contracting": ["Negotiate; file for commission approval"], "NTP & delivery": ["Monitor milestones and security"]},
+                         ["RFP & pro forma contracts", "Evaluation report"], ["Fairness challenges", "Shortlisted projects that never build"]),
+            "investor": P("Medium", "Creates contracted assets for tax equity, debt and M&A.",
+                          {"Bid preparation": ["Support bidders with financing letters where requested"], "Award & contracting": ["Diligence executed PPAs"]},
+                          ["Financing support letters"], ["Tax-credit eligibility vs COD"]),
+            "oem": P("Medium", "Bid pricing depends on equipment quotes and delivery slots.",
+                     {"Bid preparation": ["Quote bidders with delivery dates"], "Award & contracting": ["Reserve capacity for shortlisted projects"]},
+                     ["Quotes", "Delivery slots"], ["Tariff/FEOC exposure"]),
+            "largeload": P("Medium", "Utility procurement is increasingly sized for large-load growth; terms may flow into large-load tariffs.",
+                           {"Issued / pre-bid": ["Engage in IRP/RFP stakeholder process to align supply with your load"]}, [], []),
+            "owner": P("Medium", "Repowering, storage additions or contract extensions can compete in all-source RFPs.",
+                       {"Bid preparation": ["Bid repower/storage additions at existing POIs"]}, [], []),
+        },
+        "stages": {"10% Concept": ["Bid-grade design, yield profile and cost"], "30% Preliminary": ["Post-shortlist design & exhibits"],
+                   "60% Detailed": ["Detailed design"], "90% Pre-final": ["Final design & test plans"], "IFC": ["Construction packages"]},
+    },
+    # =================================================================== wind auctions / CfD
+    {
+        "id": "wind_auction", "name": "Wind auctions & CfD allocation rounds (offshore/onshore)", "short": "Wind auction / CfD",
+        "pattern": r"contracts? for difference|\bcfd\b|allocation round|\bar[0-9]+\b|seabed|leasing round|offshore wind.{0,40}(auction|tender|round|lease)|"
+                   r"(auction|tender|round).{0,40}(offshore|onshore) wind|strike price",
+        "what": "Projects qualify (consents, grid, supply-chain plan for larger projects), then submit sealed bids against an "
+                "administrative strike price; winners sign contracts tied to delivery years. Seabed leasing rounds precede CfD for offshore.",
+        "roles": {
+            "engineering": P("High", "Strike price depends on layout, turbine choice, foundations and export design maturity.",
+                             {"Issued / pre-bid": ["Confirm qualification evidence: consents, grid offer, design maturity"],
+                              "Bid preparation": ["Layout/wake yield; foundation and export-cable concept; capex for bid model"],
+                              "Award & contracting": ["FEED and supply-chain engineering for FID"], "NTP & delivery": ["Detailed design, interface management"]},
+                             ["Yield & wake study", "Foundation/export concept", "FEED"], ["Turbine model changes after bid", "Grid connection date vs delivery year"]),
+            "developer": P("High", "Bid price sets project economics for the contract term; delivery-year risk is material.",
+                           {"Issued / pre-bid": ["Submit qualification and supply-chain plan if required"], "Bid preparation": ["Set sealed bid vs administrative strike price"],
+                            "Award & contracting": ["Sign contract; progress to FID"], "NTP & delivery": ["Meet milestone requirements"]},
+                           ["Qualification application", "Sealed bid", "Supply-chain plan"], ["Inflation and supply-chain cost shocks"]),
+            "epc": P("Medium", "Installation vessels, foundations and cables are bottlenecks.", {"Award & contracting": ["Reserve vessels/fabrication slots"]},
+                     ["Installation proposal"], ["Vessel availability"]),
+            "utility": P("Medium", "TSO connection offers and grid reinforcement must align with delivery years.",
+                         {"Award & contracting": ["Confirm connection dates"]}, [], ["Grid delays"]),
+            "investor": P("High", "Contracted revenue underpins large financings.", {"Award & contracting": ["Diligence strike price adequacy"]},
+                          [], ["Cost inflation vs fixed strike price"]),
+            "oem": P("High", "Turbine, cable and foundation orders follow awards.", {"Award & contracting": ["Secure orders; local content commitments"]},
+                     [], ["Capacity constraints"]),
+            "largeload": P("Low", "Long-term clean supply; CPPAs may complement CfD revenue.", {"Award & contracting": ["Explore corporate PPAs with winners"]}, [], []),
+            "owner": P("Low", "Repowering/extension opportunities.", {"Bid preparation": ["Assess repowering bids"]}, [], []),
+        },
+        "stages": {"10% Concept": ["Layout, yield and capex for bid"], "30% Preliminary": ["FEED"], "60% Detailed": ["Detailed design"],
+                   "90% Pre-final": [], "IFC": ["Installation packages"]},
+    },
+    # =================================================================== data center / corporate PPA RFPs
+    {
+        "id": "dc_ppa", "name": "Data center & corporate clean-power RFPs (PPAs, 24/7 CFE, co-location)", "short": "Data center / CPPA",
+        "pattern": r"(data cent(er|re)|hyperscal|\bai\b|corporate|meta|google|microsoft|amazon|aws).{0,60}(rfp|ppa|power purchase|procure|seeks|request)|"
+                   r"24/7|carbon[- ]free energy|\bcfe\b|clean transition tariff",
+        "what": "Hyperscalers and corporates buy power via PPAs and tariffs, increasingly requiring hourly (24/7) carbon-free matching, "
+                "auditable delivery data, firm/backup supply and speed to energization; co-location and on-site generation are options.",
+        "roles": {
+            "engineering": P("High", "Winning offers are designed around the load: hourly profiles, firming with BESS, and interconnection speed.",
+                             {"Bid preparation": ["Hourly generation vs load matching; BESS firming to target CFE %", "Interconnection/co-location options and timelines"],
+                              "Award & contracting": ["Design basis for co-located or grid-delivered supply"], "NTP & delivery": ["Metering & hourly verification architecture"]},
+                             ["Hourly matching model", "Firming design", "Metering/verification design"], ["Deliverability to the load zone", "Data granularity for 24/7 claims"]),
+            "developer": P("High", "Premium offtakers who value firmness, speed and verification over lowest price.",
+                           {"Bid preparation": ["Structure hybrid portfolio offers (solar+wind+BESS)"], "Award & contracting": ["Negotiate shape, basis and verification terms"]},
+                           ["Offer structure", "Hourly profile"], ["Shape and basis risk", "Co-location regulatory risk"]),
+            "epc": P("Medium", "Fast-track builds and on-site power plants.", {"NTP & delivery": ["Compressed schedules; long-lead HV equipment"]}, [], ["Schedule penalties"]),
+            "utility": P("High", "Large-load service and clean tariffs must be designed and approved.", {"Award & contracting": ["Clean/large-load tariff design"]}, [], ["Cost shifting to other customers"]),
+            "investor": P("High", "Investment-grade offtake but complex structures.", {"Award & contracting": ["Diligence shape and verification obligations"]}, [], []),
+            "oem": P("Medium", "BESS and HV equipment demand.", {"Bid preparation": ["Quote firming storage and transformers"]}, [], []),
+            "largeload": P("High", "This is your procurement: define product, verification and speed-to-power requirements.",
+                           {"Issued / pre-bid": ["Define hourly CFE target, firmness and backup needs"], "Submission & evaluation": ["Evaluate shape, additionality, verification"],
+                            "Award & contracting": ["Negotiate PPA/tariff; align with utility service"]},
+                           ["RFP & term sheet"], ["Over-reliance on annual RECs vs hourly matching"]),
+            "owner": P("Medium", "Existing assets near load hubs can be recontracted at premiums.", {"Bid preparation": ["Offer recontracting/co-location"]}, [], []),
+        },
+        "stages": {"10% Concept": ["Hourly matching & firming concept"], "30% Preliminary": ["Interconnection/co-location design basis"],
+                   "60% Detailed": ["Metering & controls"], "90% Pre-final": [], "IFC": ["Construction packages"]},
+    },
+    # =================================================================== EPC tenders
+    {
+        "id": "epc_tender", "name": "EPC / BoS / balance-of-plant tender", "short": "EPC tender",
+        "pattern": r"\bepc\b|balance of (plant|system)|\bbos\b|turnkey|engineering,? procurement and construction|construction contract",
+        "what": "Owners tender engineering, procurement and construction scopes with technical specifications, guarantees, "
+                "liquidated damages and schedule; bids are evaluated on price, technical compliance and track record.",
+        "roles": {
+            "engineering": P("High", "Owner's-engineer and engineer-of-record opportunity on both sides of the tender.",
+                             {"Issued / pre-bid": ["Offer owner's-engineer services: technical volume, specs, bid evaluation"],
+                              "Bid preparation": ["Support EPC bidders with bid design, quantities and value engineering"],
+                              "Award & contracting": ["Technical exhibits; design review plan"], "NTP & delivery": ["Engineer of record: 60/90/IFC; QA/QC"]},
+                             ["Technical specification", "Bid evaluation report", "IFC drawings"], ["Spec gaps that become change orders"]),
+            "developer": P("Medium", "Your EPC tender: price certainty and guarantees drive financing.", {"Submission & evaluation": ["Evaluate bids with owner's engineer"],
+                           "Award & contracting": ["Negotiate guarantees and LDs"]}, ["EPC contract"], ["Thinly capitalized contractors"]),
+            "epc": P("High", "Direct opportunity.", {"Bid preparation": ["Quantities, subcontract quotes, schedule, risk register"],
+                     "Award & contracting": ["Negotiate LDs, caps, change process"], "NTP & delivery": ["Mobilize; procure long-leads"]},
+                     ["Priced proposal", "Schedule", "Execution plan"], ["Fixed price vs equipment volatility"]),
+            "utility": P("Low", "Relevant for utility-owned builds.", {"Submission & evaluation": ["Evaluate if utility-owned"]}, [], []),
+            "investor": P("Medium", "Lender's engineer reviews EPC terms.", {"Award & contracting": ["Diligence EPC wrap and guarantees"]}, [], []),
+            "oem": P("Medium", "Equipment packages flow from EPC award.", {"Award & contracting": ["Quote EPC winners"]}, [], []),
+            "largeload": P("Low", "Relevant for on-site power plants.", {"Award & contracting": ["Use owner's engineer for on-site energy EPCs"]}, [], []),
+            "owner": P("Low", "Benchmark for repowering EPCs.", {"Bid preparation": ["Benchmark prices"]}, [], []),
+        },
+        "stages": {"10% Concept": [], "30% Preliminary": ["Owner's technical specification"], "60% Detailed": ["EOR detailed design"],
+                   "90% Pre-final": ["Final review"], "IFC": ["IFC issue & construction support"]},
+    },
+]
+for t in RFP_TYPES:
+    t["_rx"] = re.compile(t["pattern"], re.I)
+    for role, g in t["roles"].items():
+        g["phases"] = {ph: g["phases"].get(ph, []) for ph in PHASES}
+
+ORDER = ["india_rfs", "bess_tender", "dc_ppa", "wind_auction", "epc_tender", "us_utility_rfp"]
+
+
+def match_rfps(title: str, summary: str = "", max_n: int = 2):
+    """Procurement archetypes for a tender, most specific first (e.g. an SECI hybrid with BESS -> India RfS + storage tender)."""
+    text = f"{title or ''} {summary or ''}"
+    by_id = {t["id"]: t for t in RFP_TYPES}
+    hits = [by_id[i] for i in ORDER if by_id[i]["_rx"].search(title or "")]
+    if not hits:
+        hits = [by_id[i] for i in ORDER if by_id[i]["_rx"].search(text)]
+    if len(hits) > 1:                      # the generic utility archetype only when nothing more specific applies
+        hits = [h for h in hits if h["id"] != "us_utility_rfp"] or hits
+    if not hits and re.search(r"\b(rfp|tender|bids?|auction|procure)", text, re.I):
+        hits = [by_id["us_utility_rfp"]]
+    return hits[:max_n]
+
+
+def match_rfp(title: str, summary: str = ""):
+    m = match_rfps(title, summary, 1)
+    return m[0] if m else None
+
+
+def rfp_guidance(rfp, role):
+    """Flatten an archetype's role guidance into the (impact, actions) shape used by the rest of the app."""
+    g = rfp["roles"][role]
+    acts = [a for ph in PHASES for a in g["phases"][ph]]
+    return {"severity": g["severity"], "impact": g["means"], "actions": acts, "rfp": rfp, "role_rfp": g}
+
+# ======================================================================
 # core/intel.py
 # ======================================================================
 # Stakeholder intelligence: what a news item or regulation means for each kind of firm, and what to do about it.
@@ -585,6 +876,7 @@ def save_archive(df: pd.DataFrame) -> None:
 # Statements of law are summaries for orientation, not legal advice: always confirm against the current order, docket,
 # standard or notification text. Last reviewed: December 2026.
 import re
+
 
 ROLES = {
     "engineering": ("Engineering firm", "Owner's engineer and design (10/30/60/90/IFC), studies, interconnection support"),
@@ -1186,9 +1478,13 @@ def perspective(item: dict, role: str):
     if not pbs and "Data Center" in (item.get("sectors") or []):   # campus/load stories -> large-load playbook
         pbs = [pb for pb in PLAYBOOKS if pb["id"] == "large_load"]
     out = []
-    if is_tender:                      # a tender is first an opportunity, then a set of rules to design to
-        gen = GENERIC["RFP / Tender"]
-        out.append((gen["name"], gen["roles"][role], gen["stages"], None))
+    if is_tender:                      # a tender is first an opportunity (by procurement archetype), then rules to design to
+        rfps = match_rfps(item.get("title", ""), item.get("summary", ""))
+        for rf in rfps:
+            out.append((rf["name"], rfp_guidance(rf, role), rf["stages"], None))
+        if not rfps:
+            gen = GENERIC["RFP / Tender"]
+            out.append((gen["name"], gen["roles"][role], gen["stages"], None))
     for pb in pbs:
         g = pb["roles"].get(role)
         if g:
@@ -1202,6 +1498,15 @@ def perspective(item: dict, role: str):
 def severity_of(views) -> str:
     best = max((SEV_ORDER[g["severity"]] for _, g, _, _ in views), default=1)
     return {3: "High", 2: "Medium", 1: "Low"}[best]
+
+
+def all_perspectives(item: dict):
+    """{role: (views, severity)} for every stakeholder."""
+    out = {}
+    for r in ROLES:
+        v = perspective(item, r)
+        out[r] = (v, severity_of(v))
+    return out
 
 # ======================================================================
 # core/newspaper.py
@@ -1361,6 +1666,27 @@ def take_box(views, sev, role, width=COL_W):
                            ("LINEBEFORE", (0, 0), (0, -1), 2.2, REDC), ("BOX", (0, 0), (-1, -1), .3, RULE),
                            ("LEFTPADDING", (0, 0), (-1, -1), 5), ("RIGHTPADDING", (0, 0), (-1, -1), 4),
                            ("TOPPADDING", (0, 0), (-1, -1), 4), ("BOTTOMPADDING", (0, 0), (-1, -1), 4)]))
+    return t
+
+
+ROLE_SHORT = {"engineering": "Engineering", "developer": "Developer", "epc": "EPC", "utility": "Utility",
+              "investor": "Investor", "oem": "OEM", "largeload": "Large load", "owner": "Owner/O&M"}
+
+
+def take_box_all(ap, width=COL_W):
+    rows = [[Paragraph("ALL PERSPECTIVES", S["takeh"]), "", ""]]
+    for role_, (vs, sev) in ap.items():
+        act = next((a for v in vs for a in v[1]["actions"] if a and a != "-"), "Monitor")
+        rows.append([Paragraph(f"<b>{ROLE_SHORT[role_]}</b>", S["takes"]),
+                     Paragraph(f"<b>{sev[0]}</b>", ParagraphStyle("sv", parent=S["takes"],
+                               textColor=REDC if sev == "High" else (colors.HexColor("#B45309") if sev == "Medium" else GREY))),
+                     Paragraph(clean(act), ParagraphStyle("ta", parent=S["takea"], fontSize=7.4, leading=8.8, leftIndent=0))])
+    t = Table(rows, colWidths=[width * .27, width * .07, width * .66])
+    t.setStyle(TableStyle([("SPAN", (0, 0), (-1, 0)), ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#FFF6EE")),
+                           ("LINEBEFORE", (0, 0), (0, -1), 2.2, REDC), ("BOX", (0, 0), (-1, -1), .3, RULE),
+                           ("LINEBELOW", (0, 1), (-1, -2), .2, colors.HexColor("#EBD3C3")), ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                           ("LEFTPADDING", (0, 0), (-1, -1), 3), ("RIGHTPADDING", (0, 0), (-1, -1), 2),
+                           ("TOPPADDING", (0, 0), (-1, -1), 1.6), ("BOTTOMPADDING", (0, 0), (-1, -1), 1.6)]))
     return t
 
 
@@ -1548,20 +1874,28 @@ def _render(df, filler, buf, ed, edition, brand, kicker, tender_rows, role=None)
     today = datetime.now(timezone.utc).astimezone(ed.tz)
     full_w = W - 2 * M
     # ---- per-story perspective (impact, actions, stages) for the chosen stakeholder
-    VIEWS = {}
+    VIEWS, ALLV = {}, {}
     if role:
         for frame_ in (df, filler):
             for _, r in (frame_.iterrows() if not frame_.empty else []):
-                v = perspective({"title": r["title"], "summary": r.get("summary", ""), "type": r["type"],
-                                 "sectors": r["sectors"]}, role)
-                VIEWS[r["id"]] = (v, severity_of(v))
+                item = {"title": r["title"], "summary": r.get("summary", ""), "type": r["type"], "sectors": r["sectors"]}
+                if role == "all":
+                    ap = all_perspectives(item)
+                    ALLV[r["id"]] = ap
+                    best = max(ap.values(), key=lambda x: SEV_ORDER[x[1]])
+                    VIEWS[r["id"]] = (ap["developer"][0], best[1])
+                else:
+                    v = perspective(item, role)
+                    VIEWS[r["id"]] = (v, severity_of(v))
 
     def take_for(r, width=COL_W):
         if not role or r["id"] not in VIEWS:
             return None
         v, sev = VIEWS[r["id"]]
-        if not any(x[3] for x in v) and sev == "Low":
+        if not any(x[3] for x in v) and sev == "Low" and r["type"] != "RFP / Tender":
             return None
+        if role == "all":
+            return take_box_all(ALLV[r["id"]], width)
         return take_box(v, sev, role, width)
     rfp = df[df["type"] == "RFP / Tender"] if not df.empty else df
     stats = [
@@ -1598,13 +1932,24 @@ def _render(df, filler, buf, ed, edition, brand, kicker, tender_rows, role=None)
             col1.append(Paragraph(f'<b>{i}.</b> <a href="{escape(r["link"])}"><b>{clean(r["title"])}</b></a> '
                                   f'<font size="6.8" color="#555555">{ed.stamp(r["published"], "%d %b · %H:%M")} &middot; '
                                   f'{clean(str(r["publisher"])).upper()} &middot; {VIEWS[r["id"]][1].upper()}</font>', S["exi"]))
-        rl = ROLES[role][0]
+        rl = "All perspectives" if role == "all" else ROLES[role][0]
         col2 = [Paragraph(f"WHAT IT MEANS FOR {clean(rl).upper()}", S["exh"]),
                 Paragraph(f"<b>{sev_n['High']}</b> high-impact &middot; <b>{sev_n['Medium']}</b> medium &middot; "
                           f"<b>{sev_n['Low']}</b> low-impact items in this edition.", S["exi"])]
-        for k, a in sorted(active.items(), key=lambda kv: -kv[1]["n"])[:4]:
-            col2.append(Paragraph(f"&bull; <b>{clean(a['pb']['short'])}</b> ({a['n']}): {clean(a['g']['impact'])}", S["exi"]))
-        if not active:
+        if role == "all":
+            col2 = [Paragraph("WHAT IT MEANS FOR EACH STAKEHOLDER", S["exh"])]
+            for role_ in ROLES:
+                hi = sum(1 for i in df["id"] if ALLV[i][role_][1] == "High")
+                me = sum(1 for i in df["id"] if ALLV[i][role_][1] == "Medium")
+                top_i = next((i for i in ranked["id"] if ALLV[i][role_][1] != "Low"), None)
+                act = (next((a for v in ALLV[top_i][role_][0] for a in v[1]["actions"] if a and a != "-"), "")
+                       if top_i else "No material items")
+                col2.append(Paragraph(f"<b>{ROLE_SHORT[role_]}</b> <font size='7' color='#A50E0E'>{hi}H &middot; {me}M</font> "
+                                      f"&mdash; {clean(act)}", ParagraphStyle("ex2", parent=S["exi"], fontSize=8.6, leading=10.4, spaceAfter=2)))
+        else:
+            for k, a in sorted(active.items(), key=lambda kv: -kv[1]["n"])[:4]:
+                col2.append(Paragraph(f"&bull; <b>{clean(a['pb']['short'])}</b> ({a['n']}): {clean(a['g']['impact'])}", S["exi"]))
+        if not active and role != "all":
             col2.append(Paragraph("No rule-driven items in this edition; see the stories and tenders below for opportunities.", S["exi"]))
         techs = ["Solar", "BESS", "Wind", "Data Center", "Grid"]
         chart = bar_chart("Stories by technology", techs, [int(df["sectors"].apply(lambda v, t=t: t in v).sum()) for t in techs],
@@ -1614,7 +1959,8 @@ def _render(df, filler, buf, ed, edition, brand, kicker, tender_rows, role=None)
                                    ("LINEBEFORE", (1, 0), (-1, -1), .4, RULE), ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#FFF6EE")),
                                    ("LEFTPADDING", (0, 0), (-1, -1), 7), ("RIGHTPADDING", (0, 0), (-1, -1), 7),
                                    ("TOPPADDING", (0, 0), (-1, -1), 6), ("BOTTOMPADDING", (0, 0), (-1, -1), 6)]))
-        top += [section_bar(f"EXECUTIVE BRIEF  |  {clean(rl).upper()} PERSPECTIVE", full_w), Spacer(1, 3), brief, Spacer(1, 8)]
+        top += [section_bar(f"EXECUTIVE BRIEF  |  {clean(rl).upper()}" + ("" if role == "all" else " PERSPECTIVE"), full_w),
+                Spacer(1, 3), brief, Spacer(1, 8)]
     rest = df
     if lead is not None:
         rest = df[df["id"] != lead["id"]]
@@ -1784,16 +2130,16 @@ def _render(df, filler, buf, ed, edition, brand, kicker, tender_rows, role=None)
     if df.empty and filler.empty:
         flow.append(Paragraph("No stories in this edition's window. Widen the period and print again.", S["h2"]))
     if role:
-        flow += _annex(df, filler, ed, edition, role, VIEWS, full_w)
+        flow += _annex(df, filler, ed, edition, role, VIEWS, full_w, ALLV)
     flow.append(_EndMarker())
     doc.build(flow)
     return doc
 
 
-def _annex(df, filler, ed, edition, role, VIEWS, full_w):
+def _annex(df, filler, ed, edition, role, VIEWS, full_w, ALLV=None):
     """Full-width intelligence pages: snapshot charts, regulatory radar, design-stage matrix, action register,
     tender pipeline, sources & method."""
-    rl = ROLES[role][0]
+    rl = "All perspectives" if role == "all" else ROLES[role][0]
     allx = pd.concat([df, filler], ignore_index=True) if not filler.empty else df
     out = [NextPageTemplate("annex"), PageBreak(),
            Paragraph("Intelligence annex", S["ah1"]),
@@ -1818,6 +2164,63 @@ def _annex(df, filler, ed, edition, role, VIEWS, full_w):
     charts.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP"), ("LINEBEFORE", (1, 0), (-1, -1), .4, RULE)]))
     out += [section_bar("MARKET SNAPSHOT", full_w), Spacer(1, 6), charts, Spacer(1, 10)]
 
+    # 1b. procurement archetypes present in this edition's tenders
+    tend_all = allx[allx["type"] == "RFP / Tender"] if not allx.empty else allx
+    arche = {}
+    for _, r in tend_all.iterrows():
+        for t in match_rfps(r["title"], r.get("summary", "") or ""):
+            arche.setdefault(t["id"], {"t": t, "n": 0})["n"] += 1
+    arche_sorted = sorted(arche.values(), key=lambda a: -a["n"])
+    small = ParagraphStyle("hm", parent=S["tcell"], fontSize=7.2, leading=8.6)
+
+    if role == "all":
+        # stakeholder heat map: procurement types + rules x stakeholders
+        rules = {}
+        for _, r in allx.iterrows():
+            for name, g, stg, pb in VIEWS.get(r["id"], ([], "Low"))[0]:
+                if pb:
+                    rules.setdefault(pb["id"], {"pb": pb, "n": 0})["n"] += 1
+        hdr = [hp("PROCUREMENT / RULE")] + [hp(ROLE_SHORT[k].upper()) for k in ROLES]
+        rows, styles = [hdr], []
+        entries = [("RFP", a["t"]["short"], f"{a['n']} tenders", a["t"]["roles"], True) for a in arche_sorted] + \
+                  [("RULE", a["pb"]["short"], f"{a['n']} items", a["pb"]["roles"], False)
+                   for a in sorted(rules.values(), key=lambda a: -a["n"])]
+        for ri, (kind, name, cnt, roles, is_rfp) in enumerate(entries, 1):
+            row = [Paragraph(f"<font color='#A50E0E'><b>{kind}</b></font> <b>{clean(name)}</b><br/>"
+                             f"<font size='6.5' color='#555555'>{cnt}</font>", S["tcell"])]
+            for ci, role_ in enumerate(ROLES, 1):
+                g = roles[role_]
+                first = (next((x for ph in PHASES for x in g["phases"][ph]), "Monitor") if is_rfp
+                         else next((x for x in g["actions"] if x and x != "-"), "Monitor"))
+                row.append(Paragraph(f"<b>{g['severity'].upper()}</b><br/>{clean(first)}", small))
+                col = {"High": "#F7C9C0", "Medium": "#FBE3B8", "Low": "#F3E6DC"}[g["severity"]]
+                styles.append(("BACKGROUND", (ci, ri), (ci, ri), colors.HexColor(col)))
+            rows.append(row)
+        if len(rows) > 1:
+            t = grid_table(rows, [full_w * .14] + [full_w * .1075] * 8)
+            t.setStyle(TableStyle(styles))
+            out += [section_bar("STAKEHOLDER HEAT MAP  |  WHAT EVERY PROCUREMENT AND RULE MEANS FOR EACH STAKEHOLDER", full_w),
+                    Spacer(1, 4), t, Spacer(1, 10)]
+
+    # RFP lifecycle: who does what at each phase
+    for a in arche_sorted:
+        t = a["t"]
+        hdr = [hp("STAKEHOLDER")] + [hp(ph.upper()) for ph in PHASES]
+        rows = [hdr]
+        for role_ in (ROLES if role == "all" else [role]):
+            g = t["roles"][role_]
+            first_cell = [Paragraph(f"<b>{clean(ROLES[role_][0])}</b> <font color='#A50E0E' size='7'>{g['severity'].upper()}</font>", S["tcell"]),
+                          Paragraph(clean(g["means"]), S["tcells"])]
+            if g["deliver"]:
+                first_cell.append(Paragraph("<b>Deliver:</b> " + clean(" · ".join(g["deliver"])), S["tcells"]))
+            if g["watch"]:
+                first_cell.append(Paragraph("<font color='#A50E0E'><b>Watch:</b> " + clean(" · ".join(g["watch"])) + "</font>", S["tcells"]))
+            rows.append([first_cell] + [[Paragraph(clean(x), small, bulletText="\u2022") for x in g["phases"][ph]] or Paragraph("&mdash;", S["tcells"])
+                                        for ph in PHASES])
+        out += [section_bar(f"RFP LIFECYCLE  |  {clean(t['name']).upper()}  |  {a['n']} TENDER{'S' if a['n'] != 1 else ''}", full_w),
+                Spacer(1, 3), Paragraph(clean(t["what"]), S["small"]), Spacer(1, 3),
+                grid_table(rows, [full_w * .22] + [full_w * .156] * 5), Spacer(1, 10)]
+
     # 2. regulatory radar
     active = {}
     for _, r in allx.iterrows():
@@ -1827,6 +2230,8 @@ def _annex(df, filler, ed, edition, role, VIEWS, full_w):
                 a["n"] += 1
                 a["latest"] = max(a["latest"], r["published"])
     rows = [[hp("RULE / SIGNAL"), hp("ITEMS"), hp("IMPACT"), hp(f"WHAT IT MEANS FOR {clean(rl).upper()}"), hp("RECOMMENDED ACTIONS")]]
+    if role == "all":
+        active = {}            # the heat map above already covers rules for every stakeholder
     for k, a in sorted(active.items(), key=lambda kv: (-SEV_ORDER[kv[1]["g"]["severity"]], -kv[1]["n"])):
         pb, g = a["pb"], a["g"]
         rows.append([[Paragraph(clean(pb["name"]), S["tcellb"]), Paragraph(clean(pb["bodies"]) + " &middot; " + clean(pb["jurisdiction"]), S["tcells"]),
@@ -1836,13 +2241,14 @@ def _annex(df, filler, ed, edition, role, VIEWS, full_w):
                                textColor=REDC if g["severity"] == "High" else (colors.HexColor("#B45309") if g["severity"] == "Medium" else GREY))),
                      Paragraph(clean(g["impact"]), S["tcell"]),
                      [Paragraph(clean(x), S["tcell"], bulletText="\u2022") for x in g["actions"] if x != "-"]])
-    out.append(section_bar(f"REGULATORY RADAR  |  {len(active)} RULES & SIGNALS IN THIS EDITION", full_w))
-    out.append(Spacer(1, 4))
-    if len(rows) > 1:
-        out.append(grid_table(rows, [full_w * .26, full_w * .07, full_w * .07, full_w * .27, full_w * .33]))
-    else:
-        out.append(Paragraph("No rule-driven items in this edition.", S["small"]))
-    out.append(Spacer(1, 10))
+    if role != "all":
+        out.append(section_bar(f"REGULATORY RADAR  |  {len(active)} RULES & SIGNALS IN THIS EDITION", full_w))
+        out.append(Spacer(1, 4))
+        if len(rows) > 1:
+            out.append(grid_table(rows, [full_w * .26, full_w * .07, full_w * .07, full_w * .27, full_w * .33]))
+        else:
+            out.append(Paragraph("No rule-driven items in this edition.", S["small"]))
+        out.append(Spacer(1, 10))
 
     # 3. design-stage matrix (engineering)
     if role == "engineering" and active:
@@ -1858,41 +2264,43 @@ def _annex(df, filler, ed, edition, role, VIEWS, full_w):
     # 4. action register: one row per unique action, with the items that triggered it
     reg = {}
     for _, r in allx.iterrows():
-        v, sev = VIEWS.get(r["id"], ([], "Low"))
-        if not any(x[3] for x in v) and sev == "Low":
+        per_role = ALLV[r["id"]].items() if role == "all" else [(role, VIEWS.get(r["id"], ([], "Low")))]
+        for role_, (v, sev) in per_role:
+          if not any(x[3] for x in v) and sev == "Low" and r["type"] != "RFP / Tender":
             continue
-        for name, g, stg, pb in v:
-            for act in g["actions"]:
+          for name, g, stg, pb in v:
+            for act in g["actions"][:4]:
                 if not act or act == "-":
                     continue
-                key = (pb["short"] if pb else name, act)
+                key = (ROLE_SHORT[role_], g["rfp"]["short"] if "rfp" in g else (pb["short"] if pb else name), act)
                 e = reg.setdefault(key, {"sev": g["severity"], "n": 0, "latest": r, "stages": []})
                 e["n"] += 1
                 if r["published"] > e["latest"]["published"]:
                     e["latest"] = r
-                if role == "engineering" and pb:
+                if role_ == "engineering" and pb:
                     e["stages"] = [st_.split()[0] for st_ in STAGES if pb["stages"].get(st_)]
     items = sorted(reg.items(), key=lambda kv: (-SEV_ORDER[kv[1]["sev"]], -kv[1]["n"]))
-    hdr = [hp("#"), hp("ACTION"), hp("RULE / TYPE"), hp("IMPACT"), hp("TRIGGERED BY")]
-    widths = [.03, .36, .13, .07, .29]
+    hdr = [hp("#"), hp("STAKEHOLDER"), hp("ACTION"), hp("RULE / RFP TYPE"), hp("IMPACT"), hp("TRIGGERED BY")]
+    widths = [.03, .08, .32, .12, .06, .27]
     if role == "engineering":
         hdr.append(hp("STAGES"))
         widths.append(.06)
     hdr += [hp("OWNER"), hp("DUE")]
     widths += [.06, .06] if role == "engineering" else [.06, .06]
     rows = [hdr]
-    for i, ((rule_, act), e) in enumerate(items[:60], 1):
+    for i, ((who, rule_, act), e) in enumerate(items[:80 if role == "all" else 60], 1):
         lr = e["latest"]
         trig = (f'{e["n"]} item{"s" if e["n"] != 1 else ""} &middot; latest: <a href="{escape(lr["link"])}">'
                 f'{clean(lr["title"])[:90]}</a> <font size="6.5" color="#555555">({ed.stamp(lr["published"], "%d %b %H:%M")})</font>')
-        row = [Paragraph(str(i), S["tcell"]), Paragraph(f"<b>{clean(act)}</b>", S["tcell"]), Paragraph(clean(rule_), S["tcell"]),
+        row = [Paragraph(str(i), S["tcell"]), Paragraph(clean(who), S["tcell"]), Paragraph(f"<b>{clean(act)}</b>", S["tcell"]),
+               Paragraph(clean(rule_), S["tcell"]),
                Paragraph(e["sev"], S["tcell"]), Paragraph(trig, S["tcell"])]
         if role == "engineering":
             row.append(Paragraph(" ".join(e["stages"]) or "&mdash;", S["tcells"]))
         row += [Paragraph("", S["tcell"]), Paragraph("", S["tcell"])]
         rows.append(row)
     tw = sum(widths)
-    out += [section_bar(f"ACTION REGISTER  |  {min(len(items), 60)} ACTIONS FOR {clean(rl).upper()}, HIGHEST IMPACT FIRST", full_w),
+    out += [section_bar(f"ACTION REGISTER  |  {min(len(items), 80 if role == 'all' else 60)} ACTIONS FOR {clean(rl).upper()}, HIGHEST IMPACT FIRST", full_w),
             Spacer(1, 4)]
     out.append(grid_table(rows, [full_w * w / tw for w in widths]) if len(rows) > 1
                else Paragraph("No actions in this edition.", S["small"]))
@@ -2200,6 +2608,33 @@ section[data-testid="stSidebar"] .stButton button {{ border-radius:10px; border:
 .ab-row li {{ font-size:13px; color:{TEXT}; margin:2px 0; line-height:1.4; }}
 .schip {{ display:inline-block; font-size:11px; font-weight:700; color:{RED}; background:#fff; border:1px solid #F6C7C2; border-radius:6px;
   padding:1px 7px; margin-right:4px; cursor:help; }}
+/* ===== all perspectives + RFP lifecycle ===== */
+.abox.all {{ background:#FAFAF9; border-color:{LINE}; border-left-color:{INK}; }}
+.abox.all .ab-h {{ color:{INK}; }}
+.pgrid {{ display:grid; grid-template-columns: repeat(4, minmax(0,1fr)); gap:6px; margin-top:8px; }}
+.pg-c {{ background:#fff; border:1px solid {LINE}; border-top:3px solid {RED}; border-radius:8px; padding:7px 9px; }}
+.pg-h {{ font-size:11.5px; font-weight:700; color:{INK}; display:flex; justify-content:space-between; align-items:center; gap:4px; }}
+.pg-h .sev {{ font-size:10px; padding:1px 6px; }}
+.pg-a {{ font-size:12px; color:#44403C; margin-top:4px; line-height:1.35; }}
+.rfpb {{ display:inline-block; font-size:10.5px; font-weight:800; letter-spacing:.05em; color:#fff; background:{RED}; padding:2px 8px;
+  border-radius:5px; margin-left:4px; text-transform:none; }}
+.rfpb.rule {{ background:{INK}; }}
+.lcs {{ display:grid; grid-template-columns: repeat(5, minmax(0,1fr)); gap:6px; margin-top:6px; }}
+.lcs > div {{ background:#fff; border:1px dashed #E2DFD9; border-radius:8px; padding:6px 8px; min-height:40px; }}
+.lcs > div.on {{ border:1px solid #F6C7C2; background:#FFF6F4; }}
+.lcs b {{ display:block; font-size:11px; color:{MUTED}; letter-spacing:.03em; margin-bottom:3px; }}
+.lcs > div.on b {{ color:{RED}; }}
+.lcs span {{ display:block; font-size:12px; color:{INK}; line-height:1.35; margin-top:3px; }}
+.ab-dw {{ font-size:12.5px; color:#44403C; margin-top:6px; line-height:1.4; }}
+.ab-dw.warn {{ color:{DARK_RED}; }}
+.hmx td.hm {{ min-width:150px; }}
+.hmx td.hm b {{ display:block; font-size:11px; letter-spacing:.05em; text-transform:uppercase; }}
+.hmx td.hm span {{ display:block; font-size:12px; color:{INK}; margin-top:3px; line-height:1.35; }}
+.rolecard .kick {{ display:inline-block; font-size:11px; font-weight:700; letter-spacing:.08em; text-transform:uppercase; padding:3px 9px; border-radius:6px; }}
+.ptable tr.hasab td {{ border-bottom:none; padding-bottom:6px; }}
+.ptable tr.abrow td {{ padding-top:0; }}
+.ptable tr.abrow:hover td {{ background:transparent; }}
+.ptable tr.abrow .abox {{ margin-top:0; }}
 /* ===== plotly cards ===== */
 div[data-testid="stPlotlyChart"] {{ background:#fff; border:1px solid {LINE}; border-radius:16px; padding:8px; }}
 /* ===== newspaper preview ===== */
@@ -2452,8 +2887,12 @@ with st.container(key="techbar"):
     t1, t2 = st.columns([4.3, 1.35], vertical_alignment="center")
     tech = t1.radio("Technology", [ALL_T] + TECHS, horizontal=True, label_visibility="collapsed", key="tech",
                     format_func=lambda t: f"{TECH_ICON[t]}  {'All' if t == ALL_T else t} · {tech_n(t)}")
-    viewas = t2.selectbox("View as", list(ROLES), key="viewas", label_visibility="collapsed",
-                          format_func=lambda r: f"👁  View as: {ROLES[r][0]}")
+    viewas = t2.selectbox("View as", ["all"] + list(ROLES), key="viewas", label_visibility="collapsed",
+                          format_func=lambda r: "👁  View as: All perspectives" if r == "all" else f"👁  View as: {ROLES[r][0]}")
+
+
+def role_label(r):
+    return "All perspectives" if r == "all" else ROLES[r][0]
 
 
 # ================================================================== filtering
@@ -2570,14 +3009,57 @@ def tags(r):
 SEV_C = {"High": RED, "Medium": "#F59E0B", "Low": "#A8A29E"}
 
 
+ROLE_ICON = {"engineering": "📐", "developer": "🏗️", "epc": "👷", "utility": "🏛️", "investor": "💼", "oem": "🏭",
+             "largeload": "🖥️", "owner": "🔧"}
+
+
+def _item(r):
+    return {"title": r["title"], "summary": r["summary"], "type": r["type"], "sectors": r["sectors"]}
+
+
+def rfp_strip(g):
+    """Lifecycle strip for one stakeholder on one procurement archetype."""
+    rg = g["role_rfp"]
+    cells = "".join(f'<div class="{"on" if rg["phases"][ph] else ""}"><b>{PHASE_SHORT[i]}</b>'
+                    + "".join(f"<span>{esc(x)}</span>" for x in rg["phases"][ph]) + "</div>" for i, ph in enumerate(PHASES))
+    extra = ""
+    if rg["deliver"]:
+        extra += f'<div class="ab-dw"><b>Deliverables:</b> {esc(" · ".join(rg["deliver"]))}</div>'
+    if rg["watch"]:
+        extra += f'<div class="ab-dw warn"><b>Watch:</b> {esc(" · ".join(rg["watch"]))}</div>'
+    return f'<div class="lcs">{cells}</div>{extra}'
+
+
 def action_box(r):
-    """What this headline means for the selected perspective: impact, top actions, design stages."""
-    views = perspective({"title": r["title"], "summary": r["summary"], "type": r["type"], "sectors": r["sectors"]}, viewas)
+    """What this headline means for the selected perspective (or for every stakeholder)."""
+    item = _item(r)
+    if viewas == "all":
+        ap = all_perspectives(item)
+        is_rfp = r["type"] == "RFP / Tender"
+        if not is_rfp and all(s_ == "Low" and not any(v[3] for v in vs) for vs, s_ in ap.values()):
+            return ""
+        badge = ""
+        if is_rfp:
+            badge = "".join(f'<span class="rfpb">{esc(t["short"])}</span>' for t in match_rfps(r["title"], r["summary"] or ""))
+        else:
+            pbs = {v[3]["short"] for vs, _ in ap.values() for v in vs if v[3]}
+            badge = "".join(f'<span class="rfpb rule">{esc(x)}</span>' for x in pbs)
+        cells = ""
+        for role_, (vs, sev) in ap.items():
+            act = next((a for v in vs for a in v[1]["actions"] if a and a != "-"), "Monitor")
+            cells += (f'<div class="pg-c" style="border-top-color:{SEV_C[sev]}"><div class="pg-h">{ROLE_ICON[role_]} {esc(ROLES[role_][0])}'
+                      f'<span class="sev" style="background:{SEV_C[sev]}">{sev[0]}</span></div><div class="pg-a">{esc(act)}</div></div>')
+        return (f'<div class="abox all"><div class="ab-h">👁 All perspectives {badge}</div>'
+                f'<div class="pgrid">{cells}</div></div>')
+    views = perspective(item, viewas)
     sev = severity_of(views)
     if not any(v[3] for v in views) and sev == "Low":
         return ""
     rows_html = ""
     for name, g, stages, pb in views:
+        if "rfp" in g:
+            rows_html += (f'<div class="ab-row"><b>{esc(g["rfp"]["short"])} · what to do at each phase</b>{rfp_strip(g)}</div>')
+            continue
         acts = [a for a in g["actions"] if a and a != "-"][:3]
         chips = ""
         if viewas == "engineering":
@@ -2585,7 +3067,7 @@ def action_box(r):
                             for s_ in STAGES if stages.get(s_))
         rows_html += (f'<div class="ab-row"><b>{esc(pb["short"] if pb else name)}</b>{chips}'
                       f'<ul>{"".join(f"<li>{esc(a)}</li>" for a in acts)}</ul></div>')
-    return (f'<div class="abox"><div class="ab-h">🛠 {esc(ROLES[viewas][0])} · actions'
+    return (f'<div class="abox"><div class="ab-h">{ROLE_ICON[viewas]} {esc(ROLES[viewas][0])} · actions'
             f'<span class="sev" style="background:{SEV_C[sev]}">{sev}</span></div>'
             f'<div class="ab-imp">{esc(views[0][1]["impact"])}</div>{rows_html}</div>')
 
@@ -2611,7 +3093,7 @@ def news_table(frame, key, mode="news"):
         summ = f'<div class="sum">{esc(trim(r["summary"], 230))}</div>' if isinstance(r["summary"], str) and r["summary"] \
             and r["summary"][:40].lower() != r["title"][:40].lower() else ""
         title = (f'<a class="tt" href="{esc(r["link"])}" target="_blank">{esc(r["title"])}</a>{new}'
-                 f'<div class="sm">{w}{esc(str(r["publisher"]))} · {ago(r["published"])}</div>{summ}{action_box(r)}')
+                 f'<div class="sm">{w}{esc(str(r["publisher"]))} · {ago(r["published"])}</div>{summ}')
         market = esc(", ".join(r["countries"][:3]))
         if mode == "rfp":
             if pd.notna(r["deadline"]):
@@ -2624,7 +3106,11 @@ def news_table(frame, key, mode="news"):
             first = f'<div class="dl">{r["published"]:%b %d}</div><div class="sm">{r["published"]:%H:%M} UTC</div>'
             tc = TYPE_COLORS.get(r["type"], INK)
             last = f'<span class="kick" style="background:{tc}12;color:{tc}">{esc(r["type"])}</span>'
-        body.append(f"<tr><td>{first}</td><td>{title}</td><td>{tags(r)}</td><td>{market}</td><td>{last}</td></tr>")
+        ab = action_box(r)
+        cls = ' class="hasab"' if ab else ""
+        body.append(f"<tr{cls}><td>{first}</td><td>{title}</td><td>{tags(r)}</td><td>{market}</td><td>{last}</td></tr>")
+        if ab:
+            body.append(f'<tr class="abrow"><td></td><td colspan="4">{ab}</td></tr>')
     st.markdown(f'<div class="tcard"><table class="ptable"><thead>{head}</thead><tbody>{"".join(body)}</tbody></table></div>',
                 unsafe_allow_html=True)
     if pages > 1:
@@ -2716,7 +3202,7 @@ def report(frame, section):
     slug = (country or "global").replace(" ", "_")
     report_slot.download_button("📰  Report PDF", pdf, mime="application/pdf", use_container_width=True,
                                 file_name=f"Sunstripe_Intel_{section.replace(' & ', '_').replace(' ', '_')}_{slug}_"
-                                          f"{datetime.now():%Y-%m-%d}.pdf", help=f"Intelligence report for this view: executive brief, {ROLES[viewas][0]} take on every story, "
+                                          f"{datetime.now():%Y-%m-%d}.pdf", help=f"Intelligence report for this view: executive brief, {role_label(viewas)} take on every story, "
                                      "regulatory radar, design-stage matrix, action register, tender pipeline")
 
 
@@ -2847,176 +3333,314 @@ elif page in ("Regulation", "Deals & PPAs"):
 
 elif page == "Stakeholder Intel":
     SEV_COL = {"High": RED, "Medium": "#F59E0B", "Low": "#A8A29E"}
-    role = viewas                       # perspective comes from the "View as" selector in the filter bar
-    rname, rdesc = ROLES[role]
-    frame = df
+    if viewas == "all":
+        frame = df
 
-    @st.cache_data(ttl=REFRESH_SEC, show_spinner=False, max_entries=64)
-    def analyse(ids: tuple, role: str, _frame):
-        rows = []
-        for _, r in _frame.iterrows():
-            views = perspective({"title": r["title"], "summary": r["summary"], "type": r["type"], "sectors": r["sectors"]}, role)
-            rows.append({"id": r["id"], "views": views, "sev": severity_of(views),
-                         "pbs": [v[3]["id"] for v in views if v[3]], "reg": any(v[3] for v in views)})
-        return rows
+        @st.cache_data(ttl=REFRESH_SEC, show_spinner=False, max_entries=32)
+        def analyse_all(ids: tuple, _frame):
+            res = {}
+            for _, r in _frame.iterrows():
+                res[r["id"]] = all_perspectives(_item(r))
+            return res
 
-    rows = analyse(tuple(frame["id"]), role, frame) if not frame.empty else []
-    by_id = {r["id"]: r for r in rows}
-    if rows:
-        frame = frame.assign(_sev=frame["id"].map(lambda i: SEV_ORDER[by_id[i]["sev"]]),
-                             _reg=frame["id"].map(lambda i: by_id[i]["reg"]))
-        frame = frame.sort_values(["_reg", "_sev", "published"], ascending=[False, False, False])
-    n_high = sum(r["sev"] == "High" for r in rows)
-    n_reg = sum(r["reg"] for r in rows)
-    active = {}
-    for r in rows:
-        for pid in r["pbs"]:
-            active[pid] = active.get(pid, 0) + 1
-    n_actions = sum(len(v[1]["actions"]) for r in rows for v in r["views"] if r["reg"])
-    kpis([(f"{len(rows):,}", "Items analysed", False), (f"{n_high}", f"High impact · {rname}", True),
-          (f"{n_reg}", "Regulatory / rule triggers", False), (f"{len(active)}", "Playbooks active", False),
-          (f"{n_actions}", "Recommended actions", False)])
-
-    pb_by_id = {pb["id"]: pb for pb in PLAYBOOKS}
-    radar = sorted(active.items(), key=lambda kv: -kv[1])[:5]
-    left = hbars("Regulatory radar", [(pb_by_id[k]["short"], v, str(v)) for k, v in radar])
-    sev_counts = {s: sum(r["sev"] == s for r in rows) for s in ["High", "Medium", "Low"]}
-    tot = sum(sev_counts.values()) or 1
-    segs = "".join(f'<div style="flex:{v};background:{SEV_COL[k]}">{v if v / tot > .05 else ""}</div>'
-                   for k, v in sev_counts.items() if v)
-    leg = "".join(f'<span><i style="background:{SEV_COL[k]}"></i>{k}</span>' for k in sev_counts)
-    mid = f'<div><h6>Impact on {esc(rname)}</h6><div class="stack">{segs}</div><div class="legend">{leg}</div></div>'
-    if role == "engineering":
-        stage_n = [(s.split()[0], sum(1 for k in active if pb_by_id[k]["stages"].get(s))) for s in STAGES]
-        right = columns_chart("Design stages affected", stage_n, hi=1)
-    else:
-        tech_n = [(t if t != "Data Center" else "DC", int(frame["sectors"].apply(lambda v, t=t: t in v).sum()) if not frame.empty else 0)
-                  for t in ["Solar", "BESS", "Wind", "Data Center"]]
-        right = columns_chart("Items by technology", tech_n, hi=0)
-    overview(left, mid, right)
-
-    st.markdown(f'<div class="rolecard"><div><div class="kick" style="background:{RED}14;color:{RED}">{esc(rname)} view</div>'
-                f'<h3>How today\'s news changes the work of {"an" if rname[0] in "AEIOU" else "a"} {esc(rname.lower())}</h3><p>{esc(rdesc)}. Guidance comes from '
-                f'curated playbooks written from standard industry practice; always confirm against the source order, '
-                f'standard or notification.</p></div></div>', unsafe_allow_html=True)
-
-    if role == "engineering" and active:
-        head = "".join(f"<th>{s}</th>" for s in STAGES)
-        body = ""
-        for k, n in sorted(active.items(), key=lambda kv: -kv[1]):
-            pb = pb_by_id[k]
-            cells = "".join("<td>" + ("".join(f"<div class='st'>{esc(x)}</div>" for x in pb["stages"].get(s, [])) or "<span class='na'>—</span>")
-                            + "</td>" for s in STAGES)
-            body += (f"<tr><td class='pbn'><b>{esc(pb['name'])}</b><div class='sm'>{esc(pb['bodies'])} · {n} item"
-                     f"{'s' if n != 1 else ''}</div></td>{cells}</tr>")
-        st.markdown(f'<div class="h2">Design-stage action matrix · {esc(BRAND)}</div><div class="h2sub">What changes in each '
-                    f'deliverable, from 10% concept to Issued for Construction, for the rules active in today\'s news</div>'
-                    f'<div class="tcard"><table class="ptable smx"><thead><tr><th style="width:230px">Rule / playbook</th>{head}'
-                    f'</tr></thead><tbody>{body}</tbody></table></div>', unsafe_allow_html=True)
-
-    heading("Impact briefs", f"{len(rows):,} items · rule-driven items first, then by impact and recency")
-    if frame.empty:
-        st.info("Nothing in view. Widen the timing, change the technology focus or clear a filter.")
-    else:
-        IP = 12
-        pages_n = max(1, -(-len(frame) // IP))
-        pg = min(st.session_state.get("pg_intel", 1), pages_n)
-        cards = []
-        for _, r in frame.iloc[(pg - 1) * IP: pg * IP].iterrows():
-            info = by_id[r["id"]]
-            blocks = ""
-            for name, g, stages, pb in info["views"]:
-                badge = (f'<span class="pbb">{esc(name)}</span><span class="bod">{esc(pb["bodies"])}</span>' if pb
-                         else f'<span class="pbb gen">{esc(name)}</span>')
-                acts = "".join(f"<li>{esc(a)}</li>" for a in g["actions"] if a and a != "-")
-                stage_html = ""
-                if role == "engineering" and any(stages.get(s) for s in STAGES):
-                    stage_html = '<div class="stg">' + "".join(
-                        f'<div class="{"on" if stages.get(s) else ""}"><b>{s.split()[0]}</b>'
-                        + "".join(f"<span>{esc(x)}</span>" for x in stages.get(s, [])) + "</div>" for s in STAGES) + "</div>"
-                what = f'<div class="what">{esc(pb["what"])}</div>' if pb else ""
-                blocks += (f'<div class="blk">{badge}<span class="sev" style="background:{SEV_COL[g["severity"]]}">{g["severity"]}</span>'
-                           f'{what}<div class="imp"><b>Impact:</b> {esc(g["impact"])}</div>'
-                           f'{f"<ul class=acts>{acts}</ul>" if acts else ""}{stage_html}</div>')
-            sevc = SEV_COL[info["sev"]]
-            cards.append(f'<div class="icard" style="border-left-color:{sevc}"><div class="ihead"><div>'
-                         f'<div class="dline">{r["published"]:%a %d %b %Y · %H:%M} UTC · {esc(str(r["publisher"]))}</div>'
-                         f'<a class="tt" href="{esc(r["link"])}" target="_blank">{esc(r["title"])}</a>'
-                         f'<div class="sm">{tags(r)} <span style="color:#6B6F76">📍 {esc(", ".join(r["countries"][:3]))}</span></div>'
-                         f'</div><span class="sevbig" style="color:{sevc};border-color:{sevc}">{info["sev"]} impact</span></div>'
-                         f'{blocks}</div>')
-        st.markdown("".join(cards), unsafe_allow_html=True)
-        if pages_n > 1:
-            c1, c2 = st.columns([5, 1], vertical_alignment="center")
-            c1.caption(f"Showing {(pg - 1) * IP + 1}–{min(pg * IP, len(frame))} of {len(frame):,}")
-            c2.number_input("Page", 1, pages_n, pg, key="pg_intel", label_visibility="collapsed")
-
-        # action register export
-        reg_rows = []
+        AP = analyse_all(tuple(frame["id"]), frame) if not frame.empty else {}
+        rfp_frame = frame[frame["type"] == "RFP / Tender"] if not frame.empty else frame
+        rules, arche = {}, {}
         for _, r in frame.iterrows():
-            for name, g, stages, pb in by_id[r["id"]]["views"]:
-                for a in g["actions"]:
-                    if a and a != "-":
-                        reg_rows.append({"published_utc": r["published"].tz_localize(None) if r["published"].tzinfo is None
-                                         else r["published"].tz_convert(None), "headline": r["title"], "link": r["link"],
-                                         "perspective": rname, "playbook": name, "severity": g["severity"], "action": a,
-                                         "owner": "", "due": "", "status": "Open"})
-        if reg_rows:
-            export_slot.download_button("⤓  Action register", pd.DataFrame(reg_rows).to_csv(index=False).encode(),
-                                        file_name=f"Sunstripe_Intel_action_register_{role}_{datetime.now():%Y%m%d}.csv",
-                                        mime="text/csv", use_container_width=True)
+            for role_, (vs, sev) in AP[r["id"]].items():
+                for name, g, stg, pb in vs:
+                    if pb:
+                        rules.setdefault(pb["id"], {"pb": pb, "items": set()})["items"].add(r["id"])
+        for _, r in rfp_frame.iterrows():
+            for t in match_rfps(r["title"], r["summary"] or ""):
+                arche.setdefault(t["id"], {"t": t, "items": []})["items"].append(r)
+        n_high_any = sum(any(sev == "High" for _, sev in AP[i].values()) for i in AP)
+        kpis([(f"{len(frame):,}", "Items analysed", False), (f"{n_high_any}", "High impact for someone", True),
+              (f"{len(rfp_frame)}", "RFPs & tenders", False), (f"{len(rules)}", "Rules triggered", False),
+              (f"{len(arche)}", "Procurement types", False)])
 
-    # ---- optional AI deep-dive
-    api_key = _secret("ANTHROPIC_API_KEY")
-    st.markdown('<div class="h2">AI deep-dive</div><div class="h2sub">A tailored brief for one item, written for the '
-                f'selected perspective{" and " + esc(BRAND) + "&#39;s design stages" if role == "engineering" else ""}</div>',
-                unsafe_allow_html=True)
-    if not api_key:
-        st.info("Add `ANTHROPIC_API_KEY` in **Manage app → Settings → Secrets** to enable AI deep-dives. "
-                "The playbook guidance above works without it.")
-    elif not frame.empty:
-        @st.cache_data(ttl=86400, show_spinner=False)
-        def ai_brief(item_id: str, role: str, title: str, summary: str, source: str, when: str, context: str):
-            model = _secret("ANTHROPIC_MODEL", "claude-sonnet-5-5")
-            firm = (f"The reader works at {BRAND}, an engineering firm delivering design and engineering services at "
-                    "10%, 30%, 60%, 90% and IFC (Issued for Construction) stages for utility-scale solar, BESS, wind and "
-                    "large-load projects.") if role == "engineering" else f"The reader is a {ROLES[role][0]}."
-            prompt = (f"{firm}\n\nNews item ({when}, {source}):\nTitle: {title}\nSummary: {summary}\n\nRelevant playbook context:\n"
-                      f"{context}\n\nWrite a concise brief with these headings: What changed; Who is affected; Impact on "
-                      f"{ROLES[role][0]}; Actions (now / next 30 days / next 90 days)"
-                      + ("; Impact by design stage (10%, 30%, 60%, 90%, IFC)" if role == "engineering" else "")
-                      + "; Open questions to verify. Use standard industry engineering practice. Be specific and practical. "
-                        "Do not invent docket numbers, dates or thresholds; say what must be confirmed in the source.")
-            resp = requests.post("https://api.anthropic.com/v1/messages", timeout=90, headers={
-                "x-api-key": api_key, "anthropic-version": "2023-06-01", "content-type": "application/json"},
-                json={"model": model, "max_tokens": 1400, "messages": [{"role": "user", "content": prompt}]})
-            resp.raise_for_status()
-            return "".join(b.get("text", "") for b in resp.json().get("content", []))
+        st.markdown('<div class="rolecard"><div><div class="kick">All perspectives</div><h3>One headline, eight stakeholders: '
+                    'who is affected, how much, and what each should do</h3><p>Pick a single stakeholder in <b>View as</b> for full '
+                    'detail. Severity: <b style="color:#FF8A7A">H</b> high, <b style="color:#FCD34D">M</b> medium, L low.</p></div></div>',
+                    unsafe_allow_html=True)
 
-        opts = list(frame["id"].head(60))
-        titles = dict(zip(frame["id"], frame["title"]))
-        pick = st.selectbox("Item", opts, format_func=lambda i: titles[i][:120], key="ai_item")
-        if st.button("✨  Generate brief", type="primary"):
-            r = frame[frame["id"] == pick].iloc[0]
-            ctx = "\n".join(f"- {n}: {g['impact']} Actions: {'; '.join(g['actions'])}" for n, g, _, _ in by_id[pick]["views"])
-            try:
-                with st.spinner("Writing the brief…"):
-                    st.markdown(ai_brief(pick, role, r["title"], r["summary"] or "", str(r["publisher"]),
-                                         f"{r['published']:%d %b %Y %H:%M} UTC", ctx))
-            except Exception as ex:  # noqa: BLE001
-                st.error(f"AI brief unavailable: {ex}")
+        # ---- stakeholder heat map: rules & procurement types x roles
+        if rules or arche:
+            hdr = "".join(f"<th>{ROLE_ICON[k]} {esc(v[0])}</th>" for k, v in ROLES.items())
+            rows_h = ""
+            for k, a in sorted(arche.items(), key=lambda kv: -len(kv[1]["items"])):
+                t = a["t"]
+                cells = ""
+                for role_ in ROLES:
+                    g = t["roles"][role_]
+                    first = next((x for ph in PHASES for x in g["phases"][ph]), "Monitor")
+                    cells += (f'<td class="hm" style="background:{SEV_C[g["severity"]]}1F;border-left:3px solid {SEV_C[g["severity"]]}">'
+                              f'<b>{g["severity"]}</b><span>{esc(first)}</span></td>')
+                rows_h += (f"<tr><td class='pbn'><span class='rfpb'>RFP</span> <b>{esc(t['short'])}</b>"
+                           f"<div class='sm'>{len(a['items'])} tender{'s' if len(a['items']) != 1 else ''}</div></td>{cells}</tr>")
+            for k, a in sorted(rules.items(), key=lambda kv: -len(kv[1]["items"])):
+                pb = a["pb"]
+                cells = ""
+                for role_ in ROLES:
+                    g = pb["roles"][role_]
+                    first = next((x for x in g["actions"] if x and x != "-"), "Monitor")
+                    cells += (f'<td class="hm" style="background:{SEV_C[g["severity"]]}1F;border-left:3px solid {SEV_C[g["severity"]]}">'
+                              f'<b>{g["severity"]}</b><span>{esc(first)}</span></td>')
+                rows_h += (f"<tr><td class='pbn'><span class='rfpb rule'>RULE</span> <b>{esc(pb['short'])}</b>"
+                           f"<div class='sm'>{esc(pb['bodies'])} · {len(a['items'])} item{'s' if len(a['items']) != 1 else ''}</div></td>{cells}</tr>")
+            st.markdown(f'<div class="h2">Stakeholder heat map</div><div class="h2sub">Every procurement type and rule in today\'s '
+                        f'news, and what it means for each stakeholder: impact rating and the first thing to do</div>'
+                        f'<div class="tcard" style="overflow-x:auto"><table class="ptable smx hmx"><thead><tr><th style="width:190px">'
+                        f'Procurement / rule</th>{hdr}</tr></thead><tbody>{rows_h}</tbody></table></div>', unsafe_allow_html=True)
 
-    # ---- playbook library
-    with st.expander(f"Playbook library: all {len(PLAYBOOKS)} rules and market signals tracked, from the {rname.lower()} view"):
-        for pb in PLAYBOOKS:
-            if tech != ALL_T and tech not in pb["sectors"]:
-                continue
-            g = pb["roles"][role]
-            acts = "".join(f"<li>{esc(a)}</li>" for a in g["actions"] if a != "-")
-            st.markdown(f'<div class="blk lib"><span class="pbb">{esc(pb["name"])}</span><span class="bod">{esc(pb["bodies"])} · '
-                        f'{esc(pb["jurisdiction"])}</span><span class="sev" style="background:{SEV_COL[g["severity"]]}">'
-                        f'{g["severity"]}</span><div class="what">{esc(pb["what"])}</div><div class="imp"><b>Impact:</b> '
-                        f'{esc(g["impact"])}</div><ul class="acts">{acts}</ul></div>', unsafe_allow_html=True)
+        # ---- RFP lifecycle board
+        if arche:
+            st.markdown('<div class="h2">RFP lifecycle board</div><div class="h2sub">Who does what at each phase, from RFP issue '
+                        'to delivery, for each type of procurement in today\'s tenders</div>', unsafe_allow_html=True)
+            for i, (k, a) in enumerate(sorted(arche.items(), key=lambda kv: -len(kv[1]["items"]))):
+                t = a["t"]
+                with st.expander(f"{t['name']}  ·  {len(a['items'])} tender{'s' if len(a['items']) != 1 else ''} in view", expanded=(i == 0)):
+                    latest = sorted(a["items"], key=lambda x: x["published"], reverse=True)[:3]
+                    st.markdown(f'<div class="what" style="margin-bottom:10px">{esc(t["what"])}</div><div class="sm">Latest: '
+                                + " · ".join(f'<a href="{esc(x["link"])}" target="_blank">{esc(x["title"][:80])}</a>' for x in latest)
+                                + "</div>", unsafe_allow_html=True)
+                    hdr = "".join(f"<th>{ph}</th>" for ph in PHASES)
+                    rows_l = ""
+                    for role_ in ROLES:
+                        g = t["roles"][role_]
+                        cells = "".join("<td>" + ("".join(f"<div class='st'>{esc(x)}</div>" for x in g["phases"][ph]) or "<span class='na'>—</span>")
+                                        + "</td>" for ph in PHASES)
+                        dw = ""
+                        if g["deliver"]:
+                            dw += f"<div class='sm'><b>Deliver:</b> {esc(' · '.join(g['deliver']))}</div>"
+                        if g["watch"]:
+                            dw += f"<div class='sm' style='color:#B8241B'><b>Watch:</b> {esc(' · '.join(g['watch']))}</div>"
+                        rows_l += (f"<tr><td class='pbn'><b>{ROLE_ICON[role_]} {esc(ROLES[role_][0])}</b> "
+                                   f"<span class='sev' style='background:{SEV_C[g['severity']]}'>{g['severity']}</span>"
+                                   f"<div class='sm' style='margin-top:6px'>{esc(g['means'])}</div>{dw}</td>{cells}</tr>")
+                    st.markdown(f'<div class="tcard" style="overflow-x:auto"><table class="ptable smx"><thead><tr><th style="width:260px">'
+                                f'Stakeholder</th>{hdr}</tr></thead><tbody>{rows_l}</tbody></table></div>', unsafe_allow_html=True)
+
+        # ---- impact cards with all-perspective grid
+        heading("Impact briefs · all perspectives", f"{len(frame):,} items · tenders and rule-driven items first")
+        if frame.empty:
+            st.info("Nothing in view. Widen the timing or clear a filter.")
+        else:
+            frame = frame.assign(_k=frame["id"].map(lambda i: (max(SEV_ORDER[s_] for _, s_ in AP[i].values()))),
+                                 _t=frame["type"].eq("RFP / Tender"))
+            frame = frame.sort_values(["_t", "_k", "published"], ascending=[False, False, False])
+            IP = 12
+            pages_n = max(1, -(-len(frame) // IP))
+            pg = min(st.session_state.get("pg_intel_all", 1), pages_n)
+            cards = []
+            for _, r in frame.iloc[(pg - 1) * IP: pg * IP].iterrows():
+                cards.append(f'<div class="icard" style="border-left-color:{RED if r["type"] == "RFP / Tender" else "#141414"}">'
+                             f'<div class="dline">{r["published"]:%a %d %b %Y · %H:%M} UTC · {esc(str(r["publisher"]))}</div>'
+                             f'<a class="tt" href="{esc(r["link"])}" target="_blank">{esc(r["title"])}</a>'
+                             f'<div class="sm">{tags(r)} <span style="color:#6B6F76">📍 {esc(", ".join(r["countries"][:3]))}</span></div>'
+                             f'{action_box(r)}</div>')
+            st.markdown("".join(cards), unsafe_allow_html=True)
+            if pages_n > 1:
+                c1, c2 = st.columns([5, 1], vertical_alignment="center")
+                c1.caption(f"Showing {(pg - 1) * IP + 1}–{min(pg * IP, len(frame))} of {len(frame):,}")
+                c2.number_input("Page", 1, pages_n, pg, key="pg_intel_all", label_visibility="collapsed")
+            reg_rows = []
+            for _, r in frame.iterrows():
+                for role_, (vs, sev) in AP[r["id"]].items():
+                    for name, g, stg, pb in vs:
+                        if "rfp" in g:
+                            for ph in PHASES:
+                                for a_ in g["role_rfp"]["phases"][ph]:
+                                    reg_rows.append({"published_utc": r["published"].tz_convert(None), "headline": r["title"], "link": r["link"],
+                                                     "stakeholder": ROLES[role_][0], "source": g["rfp"]["short"], "phase": ph,
+                                                     "severity": g["severity"], "action": a_, "owner": "", "due": "", "status": "Open"})
+                        else:
+                            for a_ in g["actions"]:
+                                if a_ and a_ != "-" and (pb or sev != "Low"):
+                                    reg_rows.append({"published_utc": r["published"].tz_convert(None), "headline": r["title"], "link": r["link"],
+                                                     "stakeholder": ROLES[role_][0], "source": pb["short"] if pb else name, "phase": "",
+                                                     "severity": g["severity"], "action": a_, "owner": "", "due": "", "status": "Open"})
+            if reg_rows:
+                export_slot.download_button("⤓  Action register", pd.DataFrame(reg_rows).to_csv(index=False).encode(),
+                                            file_name=f"Sunstripe_Intel_action_register_all_{datetime.now():%Y%m%d}.csv",
+                                            mime="text/csv", use_container_width=True)
+    else:
+        role = viewas                       # perspective comes from the "View as" selector in the filter bar
+        rname, rdesc = ROLES[role]
+        frame = df
+
+        @st.cache_data(ttl=REFRESH_SEC, show_spinner=False, max_entries=64)
+        def analyse(ids: tuple, role: str, _frame):
+            rows = []
+            for _, r in _frame.iterrows():
+                views = perspective({"title": r["title"], "summary": r["summary"], "type": r["type"], "sectors": r["sectors"]}, role)
+                rows.append({"id": r["id"], "views": views, "sev": severity_of(views),
+                             "pbs": [v[3]["id"] for v in views if v[3]], "reg": any(v[3] for v in views)})
+            return rows
+
+        rows = analyse(tuple(frame["id"]), role, frame) if not frame.empty else []
+        by_id = {r["id"]: r for r in rows}
+        if rows:
+            frame = frame.assign(_sev=frame["id"].map(lambda i: SEV_ORDER[by_id[i]["sev"]]),
+                                 _reg=frame["id"].map(lambda i: by_id[i]["reg"]))
+            frame = frame.sort_values(["_reg", "_sev", "published"], ascending=[False, False, False])
+        n_high = sum(r["sev"] == "High" for r in rows)
+        n_reg = sum(r["reg"] for r in rows)
+        active = {}
+        for r in rows:
+            for pid in r["pbs"]:
+                active[pid] = active.get(pid, 0) + 1
+        n_actions = sum(len(v[1]["actions"]) for r in rows for v in r["views"] if r["reg"])
+        kpis([(f"{len(rows):,}", "Items analysed", False), (f"{n_high}", f"High impact · {rname}", True),
+              (f"{n_reg}", "Regulatory / rule triggers", False), (f"{len(active)}", "Playbooks active", False),
+              (f"{n_actions}", "Recommended actions", False)])
+
+        pb_by_id = {pb["id"]: pb for pb in PLAYBOOKS}
+        radar = sorted(active.items(), key=lambda kv: -kv[1])[:5]
+        left = hbars("Regulatory radar", [(pb_by_id[k]["short"], v, str(v)) for k, v in radar])
+        sev_counts = {s: sum(r["sev"] == s for r in rows) for s in ["High", "Medium", "Low"]}
+        tot = sum(sev_counts.values()) or 1
+        segs = "".join(f'<div style="flex:{v};background:{SEV_COL[k]}">{v if v / tot > .05 else ""}</div>'
+                       for k, v in sev_counts.items() if v)
+        leg = "".join(f'<span><i style="background:{SEV_COL[k]}"></i>{k}</span>' for k in sev_counts)
+        mid = f'<div><h6>Impact on {esc(rname)}</h6><div class="stack">{segs}</div><div class="legend">{leg}</div></div>'
+        if role == "engineering":
+            stage_n = [(s.split()[0], sum(1 for k in active if pb_by_id[k]["stages"].get(s))) for s in STAGES]
+            right = columns_chart("Design stages affected", stage_n, hi=1)
+        else:
+            tech_n = [(t if t != "Data Center" else "DC", int(frame["sectors"].apply(lambda v, t=t: t in v).sum()) if not frame.empty else 0)
+                      for t in ["Solar", "BESS", "Wind", "Data Center"]]
+            right = columns_chart("Items by technology", tech_n, hi=0)
+        overview(left, mid, right)
+
+        st.markdown(f'<div class="rolecard"><div><div class="kick" style="background:{RED}14;color:{RED}">{esc(rname)} view</div>'
+                    f'<h3>How today\'s news changes the work of {"an" if rname[0] in "AEIOU" else "a"} {esc(rname.lower())}</h3><p>{esc(rdesc)}. Guidance comes from '
+                    f'curated playbooks written from standard industry practice; always confirm against the source order, '
+                    f'standard or notification.</p></div></div>', unsafe_allow_html=True)
+
+        if role == "engineering" and active:
+            head = "".join(f"<th>{s}</th>" for s in STAGES)
+            body = ""
+            for k, n in sorted(active.items(), key=lambda kv: -kv[1]):
+                pb = pb_by_id[k]
+                cells = "".join("<td>" + ("".join(f"<div class='st'>{esc(x)}</div>" for x in pb["stages"].get(s, [])) or "<span class='na'>—</span>")
+                                + "</td>" for s in STAGES)
+                body += (f"<tr><td class='pbn'><b>{esc(pb['name'])}</b><div class='sm'>{esc(pb['bodies'])} · {n} item"
+                         f"{'s' if n != 1 else ''}</div></td>{cells}</tr>")
+            st.markdown(f'<div class="h2">Design-stage action matrix · {esc(BRAND)}</div><div class="h2sub">What changes in each '
+                        f'deliverable, from 10% concept to Issued for Construction, for the rules active in today\'s news</div>'
+                        f'<div class="tcard"><table class="ptable smx"><thead><tr><th style="width:230px">Rule / playbook</th>{head}'
+                        f'</tr></thead><tbody>{body}</tbody></table></div>', unsafe_allow_html=True)
+
+        heading("Impact briefs", f"{len(rows):,} items · rule-driven items first, then by impact and recency")
+        if frame.empty:
+            st.info("Nothing in view. Widen the timing, change the technology focus or clear a filter.")
+        else:
+            IP = 12
+            pages_n = max(1, -(-len(frame) // IP))
+            pg = min(st.session_state.get("pg_intel", 1), pages_n)
+            cards = []
+            for _, r in frame.iloc[(pg - 1) * IP: pg * IP].iterrows():
+                info = by_id[r["id"]]
+                blocks = ""
+                for name, g, stages, pb in info["views"]:
+                    if "rfp" in g:
+                        blocks += (f'<div class="blk"><span class="pbb">{esc(g["rfp"]["name"])}</span>'
+                                   f'<span class="sev" style="background:{SEV_COL[g["severity"]]}">{g["severity"]}</span>'
+                                   f'<div class="what">{esc(g["rfp"]["what"])}</div><div class="imp"><b>What it means:</b> '
+                                   f'{esc(g["impact"])}</div>{rfp_strip(g)}</div>')
+                        continue
+                    badge = (f'<span class="pbb">{esc(name)}</span><span class="bod">{esc(pb["bodies"])}</span>' if pb
+                             else f'<span class="pbb gen">{esc(name)}</span>')
+                    acts = "".join(f"<li>{esc(a)}</li>" for a in g["actions"] if a and a != "-")
+                    stage_html = ""
+                    if role == "engineering" and any(stages.get(s) for s in STAGES):
+                        stage_html = '<div class="stg">' + "".join(
+                            f'<div class="{"on" if stages.get(s) else ""}"><b>{s.split()[0]}</b>'
+                            + "".join(f"<span>{esc(x)}</span>" for x in stages.get(s, [])) + "</div>" for s in STAGES) + "</div>"
+                    what = f'<div class="what">{esc(pb["what"])}</div>' if pb else ""
+                    blocks += (f'<div class="blk">{badge}<span class="sev" style="background:{SEV_COL[g["severity"]]}">{g["severity"]}</span>'
+                               f'{what}<div class="imp"><b>Impact:</b> {esc(g["impact"])}</div>'
+                               f'{f"<ul class=acts>{acts}</ul>" if acts else ""}{stage_html}</div>')
+                sevc = SEV_COL[info["sev"]]
+                cards.append(f'<div class="icard" style="border-left-color:{sevc}"><div class="ihead"><div>'
+                             f'<div class="dline">{r["published"]:%a %d %b %Y · %H:%M} UTC · {esc(str(r["publisher"]))}</div>'
+                             f'<a class="tt" href="{esc(r["link"])}" target="_blank">{esc(r["title"])}</a>'
+                             f'<div class="sm">{tags(r)} <span style="color:#6B6F76">📍 {esc(", ".join(r["countries"][:3]))}</span></div>'
+                             f'</div><span class="sevbig" style="color:{sevc};border-color:{sevc}">{info["sev"]} impact</span></div>'
+                             f'{blocks}</div>')
+            st.markdown("".join(cards), unsafe_allow_html=True)
+            if pages_n > 1:
+                c1, c2 = st.columns([5, 1], vertical_alignment="center")
+                c1.caption(f"Showing {(pg - 1) * IP + 1}–{min(pg * IP, len(frame))} of {len(frame):,}")
+                c2.number_input("Page", 1, pages_n, pg, key="pg_intel", label_visibility="collapsed")
+
+            # action register export
+            reg_rows = []
+            for _, r in frame.iterrows():
+                for name, g, stages, pb in by_id[r["id"]]["views"]:
+                    for a in g["actions"]:
+                        if a and a != "-":
+                            reg_rows.append({"published_utc": r["published"].tz_localize(None) if r["published"].tzinfo is None
+                                             else r["published"].tz_convert(None), "headline": r["title"], "link": r["link"],
+                                             "perspective": rname, "playbook": name, "severity": g["severity"], "action": a,
+                                             "owner": "", "due": "", "status": "Open"})
+            if reg_rows:
+                export_slot.download_button("⤓  Action register", pd.DataFrame(reg_rows).to_csv(index=False).encode(),
+                                            file_name=f"Sunstripe_Intel_action_register_{role}_{datetime.now():%Y%m%d}.csv",
+                                            mime="text/csv", use_container_width=True)
+
+        # ---- optional AI deep-dive
+        api_key = _secret("ANTHROPIC_API_KEY")
+        st.markdown('<div class="h2">AI deep-dive</div><div class="h2sub">A tailored brief for one item, written for the '
+                    f'selected perspective{" and " + esc(BRAND) + "&#39;s design stages" if role == "engineering" else ""}</div>',
+                    unsafe_allow_html=True)
+        if not api_key:
+            st.info("Add `ANTHROPIC_API_KEY` in **Manage app → Settings → Secrets** to enable AI deep-dives. "
+                    "The playbook guidance above works without it.")
+        elif not frame.empty:
+            @st.cache_data(ttl=86400, show_spinner=False)
+            def ai_brief(item_id: str, role: str, title: str, summary: str, source: str, when: str, context: str):
+                model = _secret("ANTHROPIC_MODEL", "claude-sonnet-5-5")
+                firm = (f"The reader works at {BRAND}, an engineering firm delivering design and engineering services at "
+                        "10%, 30%, 60%, 90% and IFC (Issued for Construction) stages for utility-scale solar, BESS, wind and "
+                        "large-load projects.") if role == "engineering" else f"The reader is a {ROLES[role][0]}."
+                prompt = (f"{firm}\n\nNews item ({when}, {source}):\nTitle: {title}\nSummary: {summary}\n\nRelevant playbook context:\n"
+                          f"{context}\n\nWrite a concise brief with these headings: What changed; Who is affected; Impact on "
+                          f"{ROLES[role][0]}; Actions (now / next 30 days / next 90 days)"
+                          + ("; Impact by design stage (10%, 30%, 60%, 90%, IFC)" if role == "engineering" else "")
+                          + "; Open questions to verify. Use standard industry engineering practice. Be specific and practical. "
+                            "Do not invent docket numbers, dates or thresholds; say what must be confirmed in the source.")
+                resp = requests.post("https://api.anthropic.com/v1/messages", timeout=90, headers={
+                    "x-api-key": api_key, "anthropic-version": "2023-06-01", "content-type": "application/json"},
+                    json={"model": model, "max_tokens": 1400, "messages": [{"role": "user", "content": prompt}]})
+                resp.raise_for_status()
+                return "".join(b.get("text", "") for b in resp.json().get("content", []))
+
+            opts = list(frame["id"].head(60))
+            titles = dict(zip(frame["id"], frame["title"]))
+            pick = st.selectbox("Item", opts, format_func=lambda i: titles[i][:120], key="ai_item")
+            if st.button("✨  Generate brief", type="primary"):
+                r = frame[frame["id"] == pick].iloc[0]
+                ctx = "\n".join(f"- {n}: {g['impact']} Actions: {'; '.join(g['actions'])}" for n, g, _, _ in by_id[pick]["views"])
+                try:
+                    with st.spinner("Writing the brief…"):
+                        st.markdown(ai_brief(pick, role, r["title"], r["summary"] or "", str(r["publisher"]),
+                                             f"{r['published']:%d %b %Y %H:%M} UTC", ctx))
+                except Exception as ex:  # noqa: BLE001
+                    st.error(f"AI brief unavailable: {ex}")
+
+        # ---- playbook library
+        with st.expander(f"Playbook library: all {len(PLAYBOOKS)} rules and market signals tracked, from the {rname.lower()} view"):
+            for pb in PLAYBOOKS:
+                if tech != ALL_T and tech not in pb["sectors"]:
+                    continue
+                g = pb["roles"][role]
+                acts = "".join(f"<li>{esc(a)}</li>" for a in g["actions"] if a != "-")
+                st.markdown(f'<div class="blk lib"><span class="pbb">{esc(pb["name"])}</span><span class="bod">{esc(pb["bodies"])} · '
+                            f'{esc(pb["jurisdiction"])}</span><span class="sev" style="background:{SEV_COL[g["severity"]]}">'
+                            f'{g["severity"]}</span><div class="what">{esc(pb["what"])}</div><div class="imp"><b>Impact:</b> '
+                            f'{esc(g["impact"])}</div><ul class="acts">{acts}</ul></div>', unsafe_allow_html=True)
 
 elif page == "Analytics":
     _PF = FONT_STACK.replace("'", "")
@@ -3108,7 +3732,7 @@ elif page == "Newspaper":
                            format_func=lambda e: f"{flag(country)}  {e}" if country and e.startswith(country) else e)
     period = e2.selectbox("Covering", list(PERIODS))
     per_section = e3.slider("Max stories per section", 4, 30, 15)
-    with_intel = st.toggle(f"Add {ROLES[viewas][0]} intelligence: executive brief, take on every story, regulatory radar, "
+    with_intel = st.toggle(f"Add {role_label(viewas)} intelligence: executive brief, take on every story, regulatory radar, "
                            "design-stage matrix, action register and tender pipeline", value=True, key="with_intel")
     paper_df = df_all[df_all["published"] >= now - pd.Timedelta(days=PERIODS[period])] if not df_all.empty else df_all
     sel = EDITIONS[edition]
