@@ -1,4 +1,4 @@
-# Sunstripe Intel / GridPulse - single-file build. Needs only app.py + requirements.txt.
+# Sunstripe Intel - single-file build. Needs only app.py + requirements.txt.
 
 # ======================================================================
 # core/sources.py
@@ -242,6 +242,8 @@ _UNIT_MW = {"gw": 1000, "mw": 1, "kw": 0.001, "gwh": 1000, "mwh": 1, "kwh": 0.00
 
 def detect_sectors(text: str, focus=None):
     tags = [s for s, rx in SECTOR_RE.items() if rx.search(text)]
+    if "Grid" in tags and any(t in tags for t in CORE_SECTORS):
+        tags.remove("Grid")          # "grid connection" is context, not a technology, when a core tech is named
     if not tags and focus:
         tags = list(focus)
     return tags or ["General"]
@@ -544,7 +546,7 @@ def merge(*frames: pd.DataFrame) -> pd.DataFrame:
             .drop(columns="_rank"))
     cutoff = pd.Timestamp.now(tz="UTC") - pd.Timedelta(days=RETENTION_DAYS)
     df = df[df["published"] >= cutoff]
-    df["deadline"] = df["summary"].fillna("").map(extract_deadline)
+    df["deadline"] = pd.to_datetime((df["title"].fillna("") + ". " + df["summary"].fillna("")).map(extract_deadline), utc=True, errors="coerce")
     return df.sort_values("published", ascending=False).reset_index(drop=True)
 
 
@@ -553,217 +555,600 @@ def save_archive(df: pd.DataFrame) -> None:
     _serialise(df.drop(columns=["deadline"], errors="ignore")).to_csv(ARCHIVE, index=False, compression="gzip")
 
 # ======================================================================
+# core/newspaper.py
+# ======================================================================
+# Broadsheet-style PDF newspaper of the latest energy news (salmon paper, serif headlines, column layout).
+import io
+import re
+from datetime import datetime, timezone
+from xml.sax.saxutils import escape
+
+import pandas as pd
+from reportlab.lib import colors
+from reportlab.lib.enums import TA_CENTER, TA_JUSTIFY, TA_LEFT
+from reportlab.lib.pagesizes import A3
+from reportlab.lib.styles import ParagraphStyle
+from reportlab.lib.units import mm
+from reportlab.platypus.flowables import HRFlowable
+from reportlab.platypus import (BaseDocTemplate, Frame, FrameBreak, KeepInFrame, KeepTogether,
+                                NextPageTemplate, PageTemplate, Paragraph, Spacer, Table, TableStyle)
+
+PAPER = colors.HexColor("#FCE9DC")
+INKC = colors.HexColor("#111111")
+RULE = colors.HexColor("#B8957F")
+REDC = colors.HexColor("#A50E0E")
+GREY = colors.HexColor("#555555")
+
+W, H = A3
+M = 14 * mm
+NCOLS = 5
+GUTTER = 6 * mm
+MAST_H = 78 * mm
+LEAD_H = 54 * mm
+
+SECTIONS = [
+    ("Solar", "SOLAR"),
+    ("BESS", "ENERGY STORAGE"),
+    ("Wind", "WIND"),
+    ("Data Center", "DATA CENTRES & LARGE LOADS"),
+    ("Policy & Regulation", "POLICY & REGULATION"),
+    ("Deals & Finance", "DEALS, PPAs & FINANCE"),
+    ("Grid", "GRID & MARKETS"),
+]
+
+# ---------------------------------------------------------------- text helpers
+_REPL = {"₹": "Rs ", "→": "->", "←": "<-", " ": " ", " ": " ", " ": " ", "‑": "-"}
+
+
+def clean(text) -> str:
+    if not isinstance(text, str):
+        return ""
+    for a, b in _REPL.items():
+        text = text.replace(a, b)
+    text = text.encode("cp1252", errors="ignore").decode("cp1252")   # standard PDF fonts = cp1252
+    return escape(re.sub(r"\s+", " ", text).strip())
+
+
+def cap_text(r) -> str:
+    parts = []
+    if r.get("capacity_mw", 0) and r["capacity_mw"] > 0:
+        v = r["capacity_mw"]
+        parts.append(f"{v / 1000:,.1f} GW".replace(".0 ", " ") if v >= 1000 else f"{v:,.0f} MW")
+    if r.get("capacity_mwh", 0) and r["capacity_mwh"] > 0:
+        v = r["capacity_mwh"]
+        parts.append(f"{v / 1000:,.1f} GWh".replace(".0 ", " ") if v >= 1000 else f"{v:,.0f} MWh")
+    return " / ".join(parts)
+
+
+# ---------------------------------------------------------------- styles
+S = {
+    "lead": ParagraphStyle("lead", fontName="Times-Bold", fontSize=40, leading=42, textColor=INKC, spaceAfter=6),
+    "deck": ParagraphStyle("deck", fontName="Times-Italic", fontSize=15, leading=19, textColor=colors.HexColor("#333333"), spaceAfter=6),
+    "by": ParagraphStyle("by", fontName="Helvetica-Bold", fontSize=8, leading=10, textColor=REDC, spaceAfter=6),
+    "body": ParagraphStyle("body", fontName="Times-Roman", fontSize=9.2, leading=11.6, alignment=TA_JUSTIFY, textColor=INKC, spaceAfter=3),
+    "h1": ParagraphStyle("h1", fontName="Times-Bold", fontSize=17, leading=19, textColor=INKC, spaceAfter=3),
+    "h2": ParagraphStyle("h2", fontName="Times-Bold", fontSize=12.5, leading=14.5, textColor=INKC, spaceAfter=2),
+    "meta": ParagraphStyle("meta", fontName="Helvetica", fontSize=6.8, leading=8.5, textColor=GREY, spaceAfter=2),
+    "sect": ParagraphStyle("sect", fontName="Helvetica-Bold", fontSize=9, leading=11, textColor=colors.white),
+    "cell": ParagraphStyle("cell", fontName="Times-Roman", fontSize=9, leading=11, textColor=INKC),
+    "cellb": ParagraphStyle("cellb", fontName="Helvetica-Bold", fontSize=7.2, leading=8.5, textColor=INKC),
+    "more": ParagraphStyle("more", fontName="Helvetica-Bold", fontSize=6.8, leading=9, textColor=REDC, spaceAfter=8),
+}
+
+
+def section_bar(title: str, width: float):
+    t = Table([[Paragraph(title, S["sect"])]], colWidths=[width])
+    t.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, -1), REDC), ("LEFTPADDING", (0, 0), (-1, -1), 5),
+                           ("TOPPADDING", (0, 0), (-1, -1), 3), ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+                           ("LINEBELOW", (0, 0), (-1, -1), 1.2, INKC)]))
+    return t
+
+
+def rule(width=0.6, color=INKC, space=4):
+    return HRFlowable(width="100%", thickness=width, color=color, spaceBefore=space, spaceAfter=space)
+
+
+def story_block(r, big=False):
+    meta = f"{clean(str(r['publisher'])).upper()} &middot; {r['published']:%d %b, %H:%M} UTC"
+    where = ", ".join(r["countries"][:2])
+    if where and where != "Global":
+        meta = f"{clean(where).upper()} &middot; " + meta
+    cap = cap_text(r)
+    out = [Paragraph(f'<a href="{escape(r["link"])}">{clean(r["title"])}</a>', S["h1" if big else "h2"]),
+           Paragraph(meta, S["meta"])]
+    summ = clean(r.get("summary", ""))
+    if summ and summ.lower()[:40] != clean(r["title"]).lower()[:40]:
+        out.append(Paragraph(summ, S["body"]))
+    if cap:
+        out.append(Paragraph(f"<b>Capacity:</b> {cap}", S["body"]))
+    out.append(Paragraph(f'<a href="{escape(r["link"])}">READ MORE &raquo;</a>', S["more"]))
+    return out
+
+
+def tender_table(rfp: pd.DataFrame, width: float, limit: int = 14):
+    rows = [[Paragraph("<b>TENDER / RFP</b>", S["cellb"]), Paragraph("<b>MARKET</b>", S["cellb"]),
+             Paragraph("<b>SIZE</b>", S["cellb"]), Paragraph("<b>DUE</b>", S["cellb"])]]
+    for _, r in rfp.head(limit).iterrows():
+        due = r["deadline"].strftime("%d %b") if pd.notna(r.get("deadline")) else "TBD"
+        rows.append([Paragraph(f'<a href="{escape(r["link"])}">{clean(r["title"])[:140]}</a>', S["cell"]),
+                     Paragraph(clean(", ".join(r["countries"][:2])), S["cell"]),
+                     Paragraph(cap_text(r) or "-", S["cell"]), Paragraph(due, S["cell"])])
+    t = Table(rows, colWidths=[width * .58, width * .18, width * .14, width * .10], repeatRows=1)
+    t.setStyle(TableStyle([
+        ("LINEABOVE", (0, 0), (-1, 0), 1.5, INKC), ("LINEBELOW", (0, 0), (-1, 0), .8, INKC),
+        ("LINEBELOW", (0, 1), (-1, -1), .3, RULE), ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("LEFTPADDING", (0, 0), (-1, -1), 3), ("RIGHTPADDING", (0, 0), (-1, -1), 3),
+        ("TOPPADDING", (0, 0), (-1, -1), 3), ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+    ]))
+    return t
+
+
+# ---------------------------------------------------------------- story assignment
+def assign_sections(df: pd.DataFrame):
+    """Each story appears once: tenders -> Tender Watch, then type sections, then first core sector."""
+    buckets = {k: [] for k, _ in SECTIONS}
+    tenders = []
+    for _, r in df.iterrows():
+        if r["type"] == "RFP / Tender":
+            tenders.append(r)
+        elif r["type"] in ("Policy & Regulation", "Deals & Finance"):
+            buckets[r["type"]].append(r)
+        else:
+            sec = next((s for s in ["Solar", "BESS", "Wind", "Data Center", "Grid"] if s in r["sectors"]), "Grid")
+            buckets[sec].append(r)
+    return buckets, pd.DataFrame(tenders)
+
+
+def pick_lead(df: pd.DataFrame):
+    if df.empty:
+        return None
+    age = (pd.Timestamp.now(tz="UTC") - df["published"]).dt.total_seconds() / 3600
+    size = (df["capacity_mw"].fillna(0) + df["capacity_mwh"].fillna(0)).clip(upper=5000) / 500
+    score = size + df["type"].isin(["RFP / Tender", "Policy & Regulation"]) * 3 - age / 12
+    score += df["summary"].fillna("").str.len().clip(upper=300) / 150
+    return df.loc[score.idxmax()]
+
+
+# ---------------------------------------------------------------- build
+def build_newspaper(df: pd.DataFrame, edition: str = "Global Edition", brand: str = "Sunstripe",
+                    max_per_section: int = 9) -> bytes:
+    df = df.sort_values("published", ascending=False).drop_duplicates("id")
+    today = datetime.now(timezone.utc)
+    buf = io.BytesIO()
+    col_w = (W - 2 * M - (NCOLS - 1) * GUTTER) / NCOLS
+    body_top = H - M - MAST_H - LEAD_H
+
+    rfp = df[df["type"] == "RFP / Tender"]
+    stats = [
+        ("STORIES", f"{len(df):,}"),
+        ("RFPs & TENDERS", f"{len(rfp):,}"),
+        ("TENDERED", f"{rfp['capacity_mw'].sum() / 1000:,.1f} GW"),
+        ("STORAGE", f"{rfp['capacity_mwh'].sum() / 1000:,.1f} GWh"),
+        ("POLICY MOVES", f"{int((df['type'] == 'Policy & Regulation').sum())}"),
+        ("MARKETS", f"{len({c for v in df['countries'] for c in v if c != 'Global'})}"),
+    ]
+    sector_counts = {lab: sum(1 for v in df["sectors"] if key in v) for key, lab in
+                     [("Solar", "Solar"), ("BESS", "Storage"), ("Wind", "Wind"), ("Data Center", "Data centres")]}
+
+    def paper_bg(c):
+        c.setFillColor(PAPER)
+        c.rect(0, 0, W, H, stroke=0, fill=1)
+
+    def front(c, doc):
+        c.saveState()
+        paper_bg(c)
+        top = H - M
+        # ears
+        c.setStrokeColor(INKC)
+        c.setLineWidth(.8)
+        c.rect(M, top - 34 * mm, 58 * mm, 30 * mm, stroke=1, fill=0)
+        c.setFont("Helvetica-Bold", 8)
+        c.setFillColor(REDC)
+        c.drawString(M + 4 * mm, top - 9 * mm, "TODAY'S SIGNALS")
+        c.setFillColor(INKC)
+        c.setFont("Times-Roman", 9)
+        for i, (k, v) in enumerate(sector_counts.items()):
+            c.drawString(M + 4 * mm, top - (14 + i * 4.6) * mm, f"{k}")
+            c.drawRightString(M + 54 * mm, top - (14 + i * 4.6) * mm, f"{v} stories")
+        c.rect(W - M - 58 * mm, top - 34 * mm, 58 * mm, 30 * mm, stroke=1, fill=0)
+        c.setFont("Helvetica-Bold", 8)
+        c.setFillColor(REDC)
+        c.drawString(W - M - 54 * mm, top - 9 * mm, "INSIDE")
+        c.setFillColor(INKC)
+        c.setFont("Times-Roman", 9)
+        for i, line in enumerate(["Tender Watch", "Policy & Regulation", "Deals, PPAs & Finance", "Data centres & large loads"]):
+            c.drawString(W - M - 54 * mm, top - (14 + i * 4.6) * mm, f"> {line}")
+        # nameplate
+        c.setFont("Times-Bold", 74)
+        c.drawCentredString(W / 2, top - 24 * mm, brand)
+        c.setFont("Helvetica-Bold", 11)
+        c.drawCentredString(W / 2, top - 32 * mm, "T H E   E N E R G Y   D A I L Y")
+        # dateline
+        y = top - 41 * mm
+        c.setLineWidth(2.2)
+        c.line(M, y, W - M, y)
+        c.setLineWidth(.6)
+        c.line(M, y - 1.6 * mm, W - M, y - 1.6 * mm)
+        c.setFont("Helvetica-Bold", 8)
+        c.drawString(M, y - 6 * mm, f"VOL. 1  |  {today:%A, %d %B %Y}".upper())
+        c.drawCentredString(W / 2, y - 6 * mm, edition.upper())
+        c.drawRightString(W - M, y - 6 * mm, "SOLAR  |  STORAGE  |  WIND  |  DATA CENTRES")
+        c.line(M, y - 8.5 * mm, W - M, y - 8.5 * mm)
+        # numbers strip
+        sy = y - 24 * mm
+        cw = (W - 2 * M) / len(stats)
+        for i, (k, v) in enumerate(stats):
+            x = M + i * cw
+            if i:
+                c.setStrokeColor(RULE)
+                c.line(x, sy + 1 * mm, x, sy + 13 * mm)
+            c.setFillColor(GREY)
+            c.setFont("Helvetica-Bold", 7)
+            c.drawCentredString(x + cw / 2, sy + 10 * mm, k)
+            c.setFillColor(REDC if i == 1 else INKC)
+            c.setFont("Times-Bold", 20)
+            c.drawCentredString(x + cw / 2, sy + 2.5 * mm, v)
+        c.setStrokeColor(INKC)
+        c.setLineWidth(1.2)
+        c.line(M, sy - 2 * mm, W - M, sy - 2 * mm)
+        _column_rules(c, body_top, skip=(1,))
+        _footer(c, doc)
+        c.restoreState()
+
+    def inner(c, doc):
+        c.saveState()
+        paper_bg(c)
+        c.setFillColor(INKC)
+        c.setFont("Times-Bold", 16)
+        c.drawString(M, H - M - 5 * mm, brand)
+        c.setFont("Helvetica-Bold", 7.5)
+        c.drawCentredString(W / 2, H - M - 4.5 * mm, "THE ENERGY DAILY")
+        c.drawRightString(W - M, H - M - 4.5 * mm, f"{today:%A, %d %B %Y}".upper())
+        c.setLineWidth(2)
+        c.line(M, H - M - 8 * mm, W - M, H - M - 8 * mm)
+        _column_rules(c, H - M - 12 * mm)
+        _footer(c, doc)
+        c.restoreState()
+
+    def _column_rules(c, ytop, skip=()):
+        c.setStrokeColor(RULE)
+        c.setLineWidth(.4)
+        for i in range(1, NCOLS):
+            if i in skip:
+                continue
+            x = M + i * col_w + (i - .5) * GUTTER
+            c.line(x, M + 8 * mm, x, ytop - 2 * mm)
+
+    def _footer(c, doc):
+        c.setStrokeColor(INKC)
+        c.setLineWidth(.6)
+        c.line(M, M + 5 * mm, W - M, M + 5 * mm)
+        c.setFont("Helvetica", 7)
+        c.setFillColor(GREY)
+        c.drawString(M, M + 1.5 * mm, f"{brand} Energy Daily  |  Compiled automatically from public sources; "
+                                      "headlines link to the original publishers.")
+        c.drawRightString(W - M, M + 1.5 * mm, f"PAGE {doc.page}")
+
+    lead_frame = Frame(M, body_top, W - 2 * M, LEAD_H, id="lead", leftPadding=0, rightPadding=0, topPadding=4, bottomPadding=4)
+    tw = 2 * col_w + GUTTER
+    tender_frame = Frame(M, M + 8 * mm, tw, body_top - M - 10 * mm, id="tw", leftPadding=0, rightPadding=0,
+                         topPadding=6, bottomPadding=0)
+    front_cols = [tender_frame] + [Frame(M + i * (col_w + GUTTER), M + 8 * mm, col_w, body_top - M - 10 * mm, id=f"f{i}",
+                                         leftPadding=0, rightPadding=0, topPadding=6, bottomPadding=0) for i in range(2, NCOLS)]
+    inner_cols = [Frame(M + i * (col_w + GUTTER), M + 8 * mm, col_w, H - 2 * M - 20 * mm, id=f"i{i}",
+                        leftPadding=0, rightPadding=0, topPadding=6, bottomPadding=0) for i in range(NCOLS)]
+
+    doc = BaseDocTemplate(buf, pagesize=A3, leftMargin=M, rightMargin=M, topMargin=M, bottomMargin=M,
+                          title=f"{brand} Energy Daily - {today:%d %b %Y}", author=brand)
+    doc.addPageTemplates([PageTemplate("front", [lead_frame] + front_cols, onPage=front),
+                          PageTemplate("inner", inner_cols, onPage=inner)])
+
+    flow = []
+    lead = pick_lead(df)
+    if lead is not None:
+        df = df[df["id"] != lead["id"]]
+        lead_parts = [Paragraph(f'<a href="{escape(lead["link"])}">{clean(lead["title"])}</a>', S["lead"])]
+        if clean(lead.get("summary", "")):
+            lead_parts.append(Paragraph(clean(lead["summary"]), S["deck"]))
+        cap = cap_text(lead)
+        lead_parts.append(Paragraph(
+            f"{clean(str(lead['publisher'])).upper()} &middot; {clean(', '.join(lead['countries'][:3])).upper()}"
+            f"{' &middot; ' + cap if cap else ''} &middot; {lead['published']:%d %b %Y, %H:%M} UTC", S["by"]))
+        flow.append(KeepInFrame(W - 2 * M, LEAD_H - 8, lead_parts, mode="shrink"))
+    flow += [FrameBreak(), NextPageTemplate("inner")]
+
+    buckets, tenders = assign_sections(df)
+    tender_box = [section_bar("TENDER WATCH  |  LATEST RFPs, AUCTIONS & BIDS", tw), Spacer(1, 4)]
+    if not tenders.empty:
+        tender_box.append(tender_table(tenders, tw, limit=40))
+    else:
+        tender_box.append(Paragraph("No new tenders in this edition's window.", S["body"]))
+    flow += [KeepInFrame(tw, body_top - M - 18 * mm, tender_box, mode="truncate"), FrameBreak()]
+    for key, title in SECTIONS:
+        rows = buckets.get(key, [])[:max_per_section]
+        if not rows:
+            continue
+        for i, r in enumerate(rows):
+            block = story_block(r, big=(i == 0)) + [rule(.3, RULE, 2)]
+            if i == 0:   # never leave a section header alone at the bottom of a column
+                block = [section_bar(title, col_w), Spacer(1, 5)] + block
+            flow.append(KeepTogether(block))
+        flow.append(Spacer(1, 6))
+    if len(flow) <= 3:
+        flow.append(Paragraph("No stories in this edition's window. Widen the period and print again.", S["h2"]))
+    doc.build(flow)
+    return buf.getvalue()
+
+# ======================================================================
 # ui/style.py
 # ======================================================================
-# Visual system: Stripe-inspired layout with a solar 'sun stripe' gradient accent.
+# Visual system: black masthead, white workspace, monochrome data with a single red accent.
 
-INK = "#0A2540"
-MUTED = "#425466"
-INDIGO = "#635BFF"
+BRAND = "Sunstripe"
+BRAND_SUFFIX = "Intel"
+
+INK = "#0B0B0C"
+TEXT = "#111827"
+MUTED = "#6B7280"
+LINE = "#E5E7EB"
+RED = "#E5372B"
+DARK_RED = "#A50E0E"
+INDIGO = RED  # legacy alias used by older helpers
+
 SECTOR_COLORS = {
-    "Solar": "#F59E0B",
-    "BESS": "#635BFF",
-    "Wind": "#06B6D4",
-    "Data Center": "#EC4899",
-    "Grid": "#10B981",
-    "Hydrogen": "#8B5CF6",
-    "General": "#94A3B8",
+    "Solar": "#0B0B0C",
+    "BESS": "#E5372B",
+    "Wind": "#4B5563",
+    "Data Center": "#9B1C1C",
+    "Grid": "#9CA3AF",
+    "Hydrogen": "#C7CBD1",
+    "General": "#D9DCE1",
 }
+SECTOR_LABEL = {"BESS": "BESS", "Data Center": "Data Center"}
 TYPE_COLORS = {
-    "RFP / Tender": "#DC2626",
-    "Policy & Regulation": "#7C3AED",
-    "Deals & Finance": "#059669",
-    "Projects": "#0284C7",
-    "News": "#64748B",
+    "RFP / Tender": "#E5372B",
+    "Policy & Regulation": "#0B0B0C",
+    "Deals & Finance": "#4B5563",
+    "Projects": "#6B7280",
+    "News": "#9CA3AF",
 }
 
-# Change these two lines to swap typefaces (any Google Font works).
-FONT = "Plus Jakarta Sans"
-FONT_URL = "https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap"
-FONT_STACK = f"'{FONT}', 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+FONT = "Inter"
+FONT_URL = "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap"
+FONT_STACK = "'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif"
 
-# Simple line icons used in headline graphics
 SECTOR_ICONS = {
-    "Solar": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="4.5"/><path d="M12 2v2.5M12 19.5V22M2 12h2.5M19.5 12H22M4.9 4.9l1.8 1.8M17.3 17.3l1.8 1.8M4.9 19.1l1.8-1.8M17.3 6.7l1.8-1.8"/></svg>',
+    "Solar": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2.5M12 19.5V22M2 12h2.5M19.5 12H22M4.9 4.9l1.8 1.8M17.3 17.3l1.8 1.8M4.9 19.1l1.8-1.8M17.3 6.7l1.8-1.8"/></svg>',
     "BESS": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="7" width="17" height="10" rx="2"/><path d="M21.5 10.5v3M11.5 9l-2.5 3.5h3.5L10 16"/></svg>',
     "Wind": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="9" r="1.4"/><path d="M12 7.6V2.5M13.2 9.7l4.4 2.6M10.8 9.7l-4.4 2.6M12 10.5 11 22h2l-1-11.5"/></svg>',
-    "Data Center": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="3.5" y="3" width="17" height="5" rx="1.5"/><rect x="3.5" y="9.5" width="17" height="5" rx="1.5"/><rect x="3.5" y="16" width="17" height="5" rx="1.5"/><path d="M7 5.5h.01M7 12h.01M7 18.5h.01M11 5.5h6M11 12h6M11 18.5h6"/></svg>',
+    "Data Center": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="3.5" y="3" width="17" height="5" rx="1.5"/><rect x="3.5" y="9.5" width="17" height="5" rx="1.5"/><rect x="3.5" y="16" width="17" height="5" rx="1.5"/><path d="M7 5.5h.01M7 12h.01M7 18.5h.01"/></svg>',
     "Grid": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 4.5 13.5H12L11 22l8.5-11.5H12L13 2z"/></svg>',
-    "Hydrogen": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 3s6 6.5 6 11a6 6 0 0 1-12 0c0-4.5 6-11 6-11z"/></svg>',
-    "General": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 5h16M4 10h16M4 15h10M4 20h7"/></svg>',
+    "Hydrogen": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3s6 6.5 6 11a6 6 0 0 1-12 0c0-4.5 6-11 6-11z"/></svg>',
+    "General": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 6h16M4 12h16M4 18h10"/></svg>',
 }
+LOGO = ('<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="#fff" stroke-width="2.2" '
+        'stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 4.5 13.5H12L11 22l8.5-11.5H12L13 2z"/></svg>')
 
 CSS = f"""
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <style>
 @import url('{FONT_URL}');
 html, body, .stApp, .stApp p, .stApp span, .stApp div, .stApp label, .stApp li, .stApp a, .stApp td, .stApp th,
-.stApp h1, .stApp h2, .stApp h3, .stApp h4, .stApp h5, .stApp h6, .stApp input, .stApp textarea, .stApp button,
-.stApp select, [data-baseweb] *, .stMarkdown, .stCaption, [data-testid="stSidebar"] * {{
-  font-family: {FONT_STACK} !important;
-}}
-/* keep Streamlit's icon font intact */
-[data-testid="stIconMaterial"], .material-symbols-rounded, .material-icons, span[class*="material-symbols"] {{
-  font-family: 'Material Symbols Rounded' !important;
-}}
-.stApp {{ -webkit-font-smoothing: antialiased; color: {INK}; }}
-.stApp p, .stApp li, .stApp label {{ color: {MUTED}; }}
-.stApp {{ background: #F6F9FC; }}
-#MainMenu, footer, header [data-testid="stToolbar"] {{ visibility: hidden; }}
-.block-container {{ padding-top: 1.2rem; max-width: 1400px; }}
+.stApp h1, .stApp h2, .stApp h3, .stApp h4, .stApp input, .stApp textarea, .stApp button, [data-baseweb] *,
+[data-testid="stSidebar"] * {{ font-family: {FONT_STACK} !important; }}
+[data-testid="stIconMaterial"], span[class*="material-symbols"], .material-icons {{ font-family: 'Material Symbols Rounded' !important; }}
+.stApp {{ background:#fff; color:{TEXT}; -webkit-font-smoothing:antialiased; }}
+[data-testid="stHeader"] {{ background: transparent; height: 0; }}
+[data-testid="stToolbar"], #MainMenu, footer {{ visibility: hidden; }}
+.block-container {{ padding: 0 2.2rem 3rem 2.2rem !important; max-width: 100% !important; }}
+[data-testid="stVerticalBlock"] {{ gap: .6rem; }}
 
-/* sun stripe hero */
-.hero {{
-  position: relative; overflow: hidden; border-radius: 18px; padding: 28px 32px 26px 32px; margin-bottom: 18px;
-  background: linear-gradient(120deg, #0A2540 0%, #1A1F71 45%, #3A2C8F 100%); color: #fff;
-  box-shadow: 0 30px 60px -12px rgba(50,50,93,.25), 0 18px 36px -18px rgba(0,0,0,.3);
-}}
-.hero:before {{
-  content: ""; position: absolute; inset: -40% -10% auto auto; width: 70%; height: 220%; transform: rotate(-12deg);
-  background: linear-gradient(100deg, rgba(255,186,8,.0) 0%, rgba(255,186,8,.55) 30%, rgba(255,99,72,.55) 55%,
-              rgba(99,91,255,.55) 78%, rgba(0,212,255,.0) 100%);
-  filter: blur(28px); opacity: .9;
-}}
-.hero > * {{ position: relative; }}
-.hero h1 {{ font-size: 30px; font-weight: 800; letter-spacing: -.02em; margin: 0 0 4px 0; color: #fff; }}
-.hero p {{ color: #C9D6EA; margin: 0; font-size: 15px; }}
-.live {{ display:inline-flex; align-items:center; gap:8px; background: rgba(255,255,255,.12); border:1px solid rgba(255,255,255,.18);
-  padding: 4px 12px; border-radius: 999px; font-size: 12px; font-weight:600; letter-spacing:.04em; margin-bottom: 12px; }}
-.dot {{ width:8px; height:8px; border-radius:50%; background:#22C55E; box-shadow:0 0 0 0 rgba(34,197,94,.7); animation:pulse 1.8s infinite; }}
-@keyframes pulse {{ 0%{{box-shadow:0 0 0 0 rgba(34,197,94,.7)}} 70%{{box-shadow:0 0 0 10px rgba(34,197,94,0)}} 100%{{box-shadow:0 0 0 0 rgba(34,197,94,0)}} }}
-
-/* KPI tiles */
-.kpi {{ background:#fff; border-radius:14px; padding:16px 18px; border:1px solid #E3E8EE;
-  box-shadow: 0 2px 5px -1px rgba(50,50,93,.08), 0 1px 3px -1px rgba(0,0,0,.05); height: 100%; }}
-.kpi .label {{ color:{MUTED}; font-size:12px; font-weight:600; text-transform:uppercase; letter-spacing:.06em; }}
-.kpi .value {{ color:{INK}; font-size:28px; font-weight:800; letter-spacing:-.02em; margin-top:2px; }}
-.kpi .sub {{ color:#8792A2; font-size:12px; margin-top:2px; }}
-.kpi .bar {{ height:3px; border-radius:3px; margin-top:10px; }}
-
-/* cards */
-.card {{ background:#fff; border:1px solid #E3E8EE; border-radius:14px; padding:16px 18px; margin-bottom:12px;
-  transition: all .15s ease; box-shadow: 0 1px 3px rgba(50,50,93,.06); }}
-.card:hover {{ transform: translateY(-1px); box-shadow: 0 13px 27px -5px rgba(50,50,93,.18), 0 8px 16px -8px rgba(0,0,0,.2); border-color:#C7D2FE; }}
-.card a.t {{ color:{INK}; font-weight:700; font-size:16px; text-decoration:none; line-height:1.35; }}
-.card a.t:hover {{ color:{INDIGO}; }}
-.card .meta {{ color:#8792A2; font-size:12.5px; margin: 4px 0 8px 0; }}
-.card .sum {{ color:{MUTED}; font-size:13.5px; line-height:1.5; margin-bottom:10px; }}
-.pill {{ display:inline-block; font-size:11px; font-weight:600; padding:3px 9px; border-radius:999px; margin:0 6px 4px 0; }}
-.pill.o {{ background:#F1F5F9; color:#334155; }}
-.pill.cap {{ background:#FFF7ED; color:#C2410C; border:1px solid #FED7AA; }}
-.pill.watch {{ background:#FEF9C3; color:#854D0E; border:1px solid #FDE68A; }}
-.new {{ background:{INDIGO}; color:#fff; font-size:10px; font-weight:700; padding:2px 7px; border-radius:6px; margin-left:6px; vertical-align:middle; }}
-
-/* brief columns */
-.brief {{ background:#fff; border:1px solid #E3E8EE; border-radius:14px; padding:14px 16px; height:100%; }}
-.brief h4 {{ margin:0 0 8px 0; font-size:13px; text-transform:uppercase; letter-spacing:.06em; }}
-.brief a {{ display:block; color:{INK}; font-size:13.5px; font-weight:600; text-decoration:none; padding:7px 0; border-top:1px solid #F1F5F9; line-height:1.35; }}
-.brief a:hover {{ color:{INDIGO}; }}
-.brief span {{ color:#8792A2; font-size:11.5px; font-weight:500; }}
-
-.section-title {{ color:{INK}; font-weight:800; font-size:20px; letter-spacing:-.01em; margin: 6px 0 10px 0; }}
-.stTabs [data-baseweb="tab-list"] {{ gap: 4px; background:#fff; padding:6px; border-radius:12px; border:1px solid #E3E8EE; }}
-.stTabs [data-baseweb="tab"] {{ height:38px; border-radius:8px; padding:0 16px; font-weight:600; color:{MUTED}; }}
-.stTabs [aria-selected="true"] {{ background:{INDIGO} !important; color:#fff !important; }}
-.stTabs [data-baseweb="tab-highlight"], .stTabs [data-baseweb="tab-border"] {{ display:none; }}
-section[data-testid="stSidebar"] {{ background:#fff; border-right:1px solid #E3E8EE; }}
-section[data-testid="stSidebar"] .sb-brand {{ font-weight:800; color:{INK}; font-size:18px; letter-spacing:-.01em; }}
-section[data-testid="stSidebar"] .sb-brand b {{ background: linear-gradient(90deg,#F59E0B,#EF4444,#635BFF); -webkit-background-clip:text; color:transparent; }}
-.stButton>button, .stDownloadButton>button {{ border-radius:8px; font-weight:600; border:1px solid #E3E8EE; }}
-.stDownloadButton>button {{ background:{INDIGO}; color:#fff; border:none; }}
-.login {{ max-width:420px; margin: 8vh auto 0 auto; background:#fff; padding:32px; border-radius:16px; border:1px solid #E3E8EE;
-  box-shadow: 0 30px 60px -12px rgba(50,50,93,.25); }}
-
-/* live headline ticker */
-.ticker {{ display:flex; align-items:center; background:#0A2540; border-radius:12px; overflow:hidden; margin: -6px 0 18px 0; height:42px; }}
-.ticker .tag {{ flex:0 0 auto; background: linear-gradient(90deg,#F59E0B,#EF4444); color:#fff; font-weight:800; font-size:12px;
-  letter-spacing:.08em; padding: 0 16px; height:100%; display:flex; align-items:center; gap:8px; }}
-.ticker .viewport {{ overflow:hidden; flex:1; position:relative; }}
-.ticker .track {{ display:inline-flex; gap:42px; white-space:nowrap; padding-left:42px; animation: tick 160s linear infinite; }}
-.ticker:hover .track {{ animation-play-state: paused; }}
-.ticker a {{ color:#E2E8F0 !important; text-decoration:none; font-size:13.5px; font-weight:600; display:inline-flex; align-items:center; gap:8px; }}
-.ticker a:hover {{ color:#fff !important; }}
-.ticker a i {{ width:8px; height:8px; border-radius:50%; display:inline-block; }}
+/* ---------- ticker strip (top) ---------- */
+.strip {{ margin: 0 -2.2rem; height: 46px; border-top: 4px solid {INK}; border-bottom:1px solid {LINE}; background:#F7F7F8;
+  overflow:hidden; display:flex; align-items:center; }}
+.strip .track {{ display:inline-flex; white-space:nowrap; animation: tick 220s linear infinite; }}
+.strip:hover .track {{ animation-play-state: paused; }}
+.strip a {{ display:inline-flex; align-items:center; gap:10px; padding: 0 26px; border-right:1px solid {LINE}; height:46px;
+  color:{TEXT} !important; text-decoration:none; font-size:14px; font-weight:500; }}
+.strip a b {{ font-weight:700; font-size:12px; letter-spacing:.04em; }}
+.strip a:hover {{ background:#fff; }}
 @keyframes tick {{ from {{ transform: translateX(0); }} to {{ transform: translateX(-50%); }} }}
 
-/* headline graphics */
-.headline {{ position:relative; border-radius:16px; overflow:hidden; background:#fff; border:1px solid #E3E8EE; height:100%;
-  box-shadow: 0 13px 27px -5px rgba(50,50,93,.12), 0 8px 16px -8px rgba(0,0,0,.12); }}
-.headline .art {{ position:relative; height:132px; overflow:hidden; display:flex; align-items:flex-end; padding:16px 18px; }}
-.headline .art svg.big {{ position:absolute; right:-18px; top:-18px; width:150px; height:150px; color:rgba(255,255,255,.28); }}
-.headline .art .num {{ color:#fff; font-size:34px; font-weight:800; letter-spacing:-.03em; line-height:1; }}
-.headline .art .num small {{ font-size:13px; font-weight:600; opacity:.85; margin-left:6px; letter-spacing:0; }}
-.headline .art .lab {{ position:absolute; top:14px; left:18px; color:#fff; font-size:11px; font-weight:800; letter-spacing:.1em;
-  background: rgba(255,255,255,.18); padding:4px 10px; border-radius:999px; backdrop-filter: blur(4px); }}
-.headline .body {{ padding:14px 18px 16px 18px; }}
-.headline .body a {{ color:{INK} !important; font-weight:800; font-size:17px; line-height:1.3; text-decoration:none; letter-spacing:-.01em; }}
-.headline .body a:hover {{ color:{INDIGO} !important; }}
-.headline .body .m {{ color:#8792A2; font-size:12.5px; margin-top:8px; }}
-.secicon {{ display:inline-flex; width:28px; height:28px; border-radius:8px; align-items:center; justify-content:center; margin-right:8px; vertical-align:middle; }}
-.secicon svg {{ width:17px; height:17px; }}
+/* ---------- black masthead ---------- */
+.mast {{ margin: 0 -2.2rem; background:{INK}; color:#fff; display:grid; grid-template-columns: 1fr auto 1fr; align-items:center;
+  padding: 22px 2.2rem; border-bottom:1px solid #26272B; }}
+.mast .t {{ font-size: 34px; font-weight: 600; letter-spacing:-.02em; color:#fff; text-align:center; }}
+.mast .r {{ display:flex; justify-content:flex-end; align-items:center; gap:28px; }}
+.mast .r span {{ color:#fff; font-weight:700; font-size:18px; }}
+.mast .sub {{ background:{DARK_RED}; color:#fff !important; font-weight:700; font-size:18px; padding: 12px 30px; border-radius:999px;
+  text-decoration:none; }}
+.mast .l {{ color:#9CA3AF; font-size:13px; font-weight:500; display:flex; align-items:center; gap:8px; }}
+.dot {{ width:8px; height:8px; border-radius:50%; background:#22C55E; display:inline-block; box-shadow:0 0 0 0 rgba(34,197,94,.7);
+  animation:pulse 1.8s infinite; }}
+@keyframes pulse {{ 0%{{box-shadow:0 0 0 0 rgba(34,197,94,.7)}} 70%{{box-shadow:0 0 0 9px rgba(34,197,94,0)}} 100%{{box-shadow:0 0 0 0 rgba(34,197,94,0)}} }}
 
-/* chart containers */
-[data-testid="stPlotlyChart"] {{ background:#fff; border:1px solid #E3E8EE; border-radius:14px; padding:6px 6px 0 6px;
-  box-shadow: 0 1px 3px rgba(50,50,93,.06); }}
+/* ---------- black nav (styled st.radio) ---------- */
+.st-key-navbar {{ margin: -0.6rem -2.2rem 0 -2.2rem; background:{INK}; padding: 6px 2.2rem 10px 2.2rem; }}
+.st-key-navbar [role="radiogroup"] {{ justify-content:center; gap: 6px 40px; flex-wrap: wrap; }}
+.st-key-navbar label {{ padding: 10px 2px !important; margin:0 !important; border-bottom: 3px solid transparent; cursor:pointer; }}
+.st-key-navbar label > div:first-child {{ display:none !important; }}
+.st-key-navbar label p, .st-key-navbar label div {{ color:#fff !important; font-weight:700 !important; font-size:19px !important; letter-spacing:-.01em; }}
+.st-key-navbar label:has(input:checked) {{ border-bottom-color:{RED}; }}
+.st-key-navbar label:hover p {{ color:#D1D5DB !important; }}
+
+/* ---------- app bar ---------- */
+.st-key-appbar {{ margin: 0 -2.2rem; padding: 14px 2.2rem; border-bottom:1px solid {LINE}; background:#fff; }}
+.brandrow {{ display:flex; align-items:center; gap:14px; height:52px; }}
+.brandrow .logo {{ width:44px; height:44px; border-radius:8px; background:{RED}; display:flex; align-items:center; justify-content:center; }}
+.brandrow .name {{ font-size:22px; font-weight:700; color:{INK}; letter-spacing:-.01em; white-space:nowrap; }}
+.st-key-appbar [data-testid="stTextInput"] input {{ height:50px; font-size:16px; background:#F9FAFB; }}
+.st-key-appbar [data-testid="stTextInput"] > div > div {{ border-radius:8px; border-color:{LINE}; }}
+.st-key-appbar [role="radiogroup"] {{ border:1px solid {LINE}; border-radius:8px; padding:4px; gap:0; display:inline-flex; flex-wrap:nowrap; }}
+.st-key-appbar [role="radiogroup"] label {{ padding: 8px 18px !important; margin:0 !important; border-radius:6px; }}
+.st-key-appbar [role="radiogroup"] label > div:first-child {{ display:none !important; }}
+.st-key-appbar [role="radiogroup"] label p {{ font-size:16px !important; color:#374151 !important; font-weight:500; white-space:nowrap; }}
+.st-key-appbar [role="radiogroup"] label:has(input:checked) {{ background:{RED}; }}
+.st-key-appbar [role="radiogroup"] label:has(input:checked) p {{ color:#fff !important; font-weight:600; }}
+.st-key-appbar .stDownloadButton button, .st-key-appbar .stButton button {{ height:50px; background:#fff !important; color:{INK} !important;
+  border:1px solid {LINE} !important; font-weight:600; border-radius:8px; }}
+
+/* ---------- sidebar: Refine results ---------- */
+section[data-testid="stSidebar"] {{ background:#fff; border-right:1px solid {LINE}; min-width: 320px !important; }}
+section[data-testid="stSidebar"] .block-container, section[data-testid="stSidebar"] [data-testid="stSidebarContent"] {{ padding-top: 8px; }}
+.refine {{ font-size:19px; font-weight:700; color:{INK}; margin: 18px 0 8px 0; }}
+.sec {{ display:flex; justify-content:space-between; font-size:14px; font-weight:600; letter-spacing:.12em; color:#374151;
+  text-transform:uppercase; margin: 20px 0 4px 0; padding-top:14px; border-top:1px solid {LINE}; }}
+section[data-testid="stSidebar"] [role="radiogroup"] {{ gap: 2px; }}
+section[data-testid="stSidebar"] [role="radiogroup"] label {{ width:100%; padding: 9px 12px !important; border:1px solid transparent; border-radius:8px; margin:0 !important; }}
+section[data-testid="stSidebar"] [role="radiogroup"] label > div:first-child {{ display:none !important; }}
+section[data-testid="stSidebar"] [role="radiogroup"] label p {{ font-size:16px !important; color:#374151 !important; width:100%; }}
+section[data-testid="stSidebar"] [role="radiogroup"] label:has(input:checked) {{ border-color:#D1D5DB; box-shadow:0 1px 2px rgba(0,0,0,.05); }}
+section[data-testid="stSidebar"] [role="radiogroup"] label:has(input:checked) p {{ color:{INK} !important; font-weight:600; }}
+section[data-testid="stSidebar"] [role="radiogroup"] label > div:last-child {{ width:100%; }}
+section[data-testid="stSidebar"] label[data-testid="stWidgetLabel"] p {{ font-size:13px !important; font-weight:600; color:{MUTED} !important; }}
+
+/* ---------- KPI strip ---------- */
+.kpis {{ display:grid; grid-template-columns: repeat(5, 1fr); border-bottom:1px solid {LINE}; margin: 0 -2.2rem; padding: 26px 2.2rem 24px 2.2rem; }}
+.kpis > div {{ padding: 0 28px; border-left:1px solid {LINE}; }}
+.kpis > div:first-child {{ border-left:none; padding-left:0; }}
+.kpis .v {{ font-size:44px; font-weight:600; letter-spacing:-.03em; color:{INK}; line-height:1.1; }}
+.kpis .v.red {{ color:{RED}; }}
+.kpis .k {{ color:#374151; font-size:16px; margin-top:6px; }}
+
+/* ---------- overview row ---------- */
+.ov {{ display:grid; grid-template-columns: 1.15fr 1fr .9fr; gap:56px; padding: 30px 0 30px 0; border-bottom:1px solid {LINE}; margin-bottom: 18px; }}
+.ov h6 {{ font-size:14px !important; letter-spacing:.12em; font-weight:600 !important; color:#374151 !important; margin:0 0 18px 0; text-transform:uppercase; padding:0; }}
+.hb {{ display:grid; grid-template-columns: 130px 1fr 52px; align-items:center; gap:14px; margin-bottom:13px; font-size:15px; color:{INK}; }}
+.hb .lab {{ white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }}
+.hb .trk {{ height:6px; background:#ECEDEF; border-radius:4px; overflow:hidden; }}
+.hb .trk i {{ display:block; height:100%; border-radius:4px; background:{INK}; }}
+.hb .val {{ text-align:right; color:#4B5563; font-size:14px; }}
+.stack {{ display:flex; height:40px; border-radius:6px; overflow:hidden; gap:2px; }}
+.stack div {{ display:flex; align-items:center; justify-content:center; color:#fff; font-weight:700; font-size:14px; min-width:22px; }}
+.legend {{ display:flex; flex-wrap:wrap; gap:10px 18px; margin-top:16px; font-size:14px; color:#374151; }}
+.legend i {{ width:8px; height:8px; border-radius:50%; display:inline-block; margin-right:7px; vertical-align:middle; }}
+.cols {{ display:flex; align-items:flex-end; gap:22px; height:150px; padding-top:10px; }}
+.cols div {{ flex:1; display:flex; flex-direction:column; align-items:center; justify-content:flex-end; height:100%; font-size:14px; color:{INK}; }}
+.cols b {{ font-weight:500; margin-bottom:8px; }}
+.cols i {{ display:block; width:100%; max-width:34px; background:#6B7280; border-radius:2px 2px 0 0; }}
+.cols span {{ color:#4B5563; margin-top:10px; font-size:14px; }}
+
+/* ---------- section headings ---------- */
+.h2 {{ font-size:30px; font-weight:700; color:{INK}; letter-spacing:-.02em; margin: 6px 0 2px 0; }}
+.h2sub {{ color:#4B5563; font-size:16px; margin-bottom: 12px; }}
+
+/* ---------- pipeline table ---------- */
+.ptable {{ width:100%; border-collapse:collapse; font-size:15px; }}
+.ptable th {{ background:#F9FAFB; text-align:left; font-size:13px; letter-spacing:.12em; font-weight:600; color:#374151; text-transform:uppercase;
+  padding: 16px 18px; border-bottom:1px solid {LINE}; }}
+.ptable td {{ padding: 16px 18px; border-bottom:1px solid {LINE}; vertical-align:top; color:{TEXT}; }}
+.ptable tr:hover td {{ background:#FAFAFA; }}
+.ptable a.tt {{ color:{INK} !important; font-weight:600; text-decoration:none; font-size:16px; line-height:1.35; }}
+.ptable a.tt:hover {{ color:{RED} !important; }}
+.ptable .sm {{ color:{MUTED}; font-size:13px; margin-top:4px; }}
+.ptable .sum {{ color:#4B5563; font-size:14px; margin-top:6px; line-height:1.45; }}
+.ptable .dl {{ font-weight:600; white-space:nowrap; }}
+.ptable .dl.hot {{ color:{RED}; }}
+.ptable .cap {{ font-weight:600; white-space:nowrap; }}
+.tag {{ display:inline-flex; align-items:center; gap:6px; font-size:13px; font-weight:500; color:#374151; margin: 0 8px 4px 0; white-space:nowrap; }}
+.tag i {{ width:8px; height:8px; border-radius:50%; display:inline-block; }}
+.kick {{ font-size:12px; font-weight:700; letter-spacing:.1em; text-transform:uppercase; }}
+.new {{ background:{RED}; color:#fff; font-size:10px; font-weight:700; padding:2px 6px; border-radius:4px; margin-left:8px; vertical-align:middle; }}
+.watch {{ background:#FEF3C7; color:#92400E; font-size:12px; font-weight:600; padding:2px 8px; border-radius:4px; margin-right:6px; }}
+
+/* ---------- top stories ---------- */
+.stories {{ display:grid; grid-template-columns: 1.4fr 1fr 1fr; gap:0; border-top:3px solid {INK}; border-bottom:1px solid {LINE}; margin-bottom:22px; }}
+.stories > div {{ padding: 18px 22px 20px 22px; border-left:1px solid {LINE}; }}
+.stories > div:first-child {{ border-left:none; padding-left:0; }}
+.stories a {{ color:{INK} !important; text-decoration:none; font-weight:700; letter-spacing:-.01em; line-height:1.25; display:block; margin-top:8px; }}
+.stories a:hover {{ color:{RED} !important; }}
+.stories .lead a {{ font-size:28px; }}
+.stories .side a {{ font-size:19px; }}
+.stories p {{ color:#4B5563 !important; font-size:15px; line-height:1.5; margin: 10px 0 0 0; }}
+.stories .m {{ color:{MUTED}; font-size:13px; margin-top:10px; }}
+.stories .big {{ font-size:40px; font-weight:600; letter-spacing:-.03em; color:{RED}; margin-top:10px; line-height:1; }}
+
+/* ---------- newspaper preview ---------- */
+.paper {{ background:#FCE9DC; padding: 26px 34px; border:1px solid #E8CBB8; box-shadow: 0 20px 40px -20px rgba(0,0,0,.35);
+  font-family: Georgia, 'Times New Roman', serif !important; color:#111; max-width: 1100px; margin: 8px auto; }}
+.stApp .paper, .stApp .paper div, .stApp .paper p, .stApp .paper span, .stApp .paper a, .stApp .paper h5 {{ font-family: Georgia, 'Times New Roman', serif !important; }}
+.stApp .paper .sh {{ font-family: Arial, Helvetica, sans-serif !important; }}
+.paper .mt {{ text-align:center; font-size:64px; font-weight:700; letter-spacing:-.02em; line-height:1; }}
+.paper .ms {{ text-align:center; font-size:14px; letter-spacing:.5em; margin-top:6px; }}
+.paper .dl {{ display:flex; justify-content:space-between; border-top:3px double #111; border-bottom:1px solid #111; padding:5px 0; margin:14px 0; font-size:12px;
+  letter-spacing:.08em; text-transform:uppercase; }}
+.paper .lead {{ font-size:40px; font-weight:700; line-height:1.08; margin: 6px 0 8px 0; }}
+.paper .deck {{ font-style:italic; font-size:17px; color:#333; }}
+.paper .cols3 {{ display:grid; grid-template-columns: repeat(3,1fr); gap: 0 22px; margin-top: 14px; border-top:1px solid #111; padding-top:10px; }}
+.paper .cols3 > div {{ border-left:1px solid #C9A994; padding-left:16px; }}
+.paper .cols3 > div:first-child {{ border-left:none; padding-left:0; }}
+.paper .sh {{ background:{DARK_RED}; color:#fff; font-family:Arial, sans-serif !important; font-weight:700; font-size:12px; letter-spacing:.12em;
+  padding:3px 8px; display:inline-block; margin-bottom:6px; }}
+.paper h5 {{ font-size:18px !important; line-height:1.2; margin:6px 0 4px 0 !important; font-weight:700; color:#111 !important; padding:0; }}
+.paper p {{ font-size:14px; line-height:1.45; color:#222 !important; margin:0 0 10px 0; text-align:justify; }}
+
+/* misc */
+.stDownloadButton button {{ border-radius:8px; font-weight:600; }}
+div[data-testid="stPlotlyChart"] {{ border:1px solid {LINE}; border-radius:10px; padding:6px; }}
+.login {{ max-width:440px; margin: 8vh auto 0 auto; padding:32px; border:1px solid {LINE}; border-radius:12px; }}
 </style>
 """
 
 # ======================================================================
 # streamlit_app.py
 # ======================================================================
-# GridPulse - live Solar / BESS / Wind / Data Center news, RFP and market-regulation intelligence.
+# Sunstripe Intel - live Solar / BESS / Wind / Data Center news, RFPs, regulation and a daily energy newspaper.
 import html
+import io
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
-# Make sure the repo root (where core/ and ui/ live) is importable on any host.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from datetime import datetime, timedelta, timezone
 
-import pandas as pd
-import plotly.express as px
-import streamlit as st
+import pandas as pd  # noqa: E402
+import plotly.express as px  # noqa: E402
+import streamlit as st  # noqa: E402
 
 
-APP_NAME = "GridPulse"
-REFRESH_SEC = 600          # live re-fetch every 10 minutes
-PAGE_SIZE = 30
+REFRESH_SEC = 600
+PAGE_SIZE = 25
+CONTACT = "mailto:sales@example.com"     # change to your sales address
+PAGES = ["Live News", "RFPs & Tenders", "Regulation", "Deals & PPAs", "Analytics", "Newspaper", "Sources"]
+TECHS = ["Solar", "BESS", "Wind", "Data Center", "Grid", "Hydrogen"]
+WINDOWS = {"Last 24 hours": 1, "Last 3 days": 3, "Last 7 days": 7, "Last 30 days": 30, "Last 90 days": 90, "All history": 3650}
 
-st.set_page_config(page_title=f"{APP_NAME} | Energy Market Intelligence", page_icon="⚡", layout="wide",
-                   initial_sidebar_state="expanded")
+st.set_page_config(page_title=f"{BRAND} {BRAND_SUFFIX}", page_icon="⚡", layout="wide", initial_sidebar_state="expanded")
 st.markdown(CSS, unsafe_allow_html=True)
 
 
-# ------------------------------------------------------------------ access control
+# ================================================================== access
 def _secret(key, default=None):
     try:
         return st.secrets.get(key, default)
-    except Exception:  # noqa: BLE001 - no secrets file configured
+    except Exception:  # noqa: BLE001
         return default
 
 
 def gate() -> bool:
-    users = _secret("users")            # [users] table in secrets: name = "password"
-    single = _secret("APP_PASSWORD")
+    users, single = _secret("users"), _secret("APP_PASSWORD")
     if not users and not single:
-        return True                      # open mode (local dev / public demo)
+        return True
     if st.session_state.get("authed"):
         return True
-    st.markdown(f"""<div class="login"><div class="live"><span class="dot"></span>LIVE MARKET INTELLIGENCE</div>
-        <h2 style="color:{INK};margin:0 0 4px 0;font-weight:800">{APP_NAME}</h2>
-        <p style="color:#425466;margin:0 0 6px 0">Sign in to your subscription.</p></div>""", unsafe_allow_html=True)
-    _, mid, _ = st.columns([1, 1.2, 1])
-    with mid:
-        with st.form("login"):
-            user = st.text_input("Email / username") if users else None
-            pw = st.text_input("Password", type="password")
-            if st.form_submit_button("Sign in", use_container_width=True):
-                ok = (users and user in users and str(users[user]) == pw) or (single and pw == single)
-                if ok:
-                    st.session_state.authed = True
-                    st.session_state.user = user or "subscriber"
-                    st.rerun()
-                st.error("Invalid credentials")
+    st.markdown(f'<div class="login"><div class="brandrow"><div class="logo">{LOGO}</div>'
+                f'<div class="name">{BRAND} {BRAND_SUFFIX}</div></div>'
+                f'<p style="margin:14px 0 0 0">Sign in to your subscription.</p></div>', unsafe_allow_html=True)
+    _, mid, _ = st.columns([1, 1.1, 1])
+    with mid.form("login"):
+        user = st.text_input("Email") if users else None
+        pw = st.text_input("Password", type="password")
+        if st.form_submit_button("Sign in", use_container_width=True, type="primary"):
+            if (users and user in users and str(users[user]) == pw) or (single and pw == single):
+                st.session_state.update(authed=True, user=user or "subscriber")
+                st.rerun()
+            st.error("Invalid credentials")
     return False
 
 
@@ -771,80 +1156,145 @@ if not gate():
     st.stop()
 
 
-# ------------------------------------------------------------------ data
+# ================================================================== data
 @st.cache_data(ttl=REFRESH_SEC, show_spinner=False)
 def load_data():
     rows, statuses = fetch_all()
     kinds = {s["name"]: s.get("kind", "media") for s in SOURCES}
-    df = merge(to_frame(rows, kinds), load_archive())
-    return df, statuses, time.time()
+    return merge(to_frame(rows, kinds), load_archive()), statuses, time.time()
 
 
-with st.spinner("Pulling the latest market signals from all sources…"):
+with st.spinner("Pulling the latest market signals…"):
     df_all, statuses, loaded_at = load_data()
-
 now = pd.Timestamp.now(tz="UTC")
+esc = html.escape
 
 
 def has_any(values, selected):
     return bool(set(values) & set(selected))
 
 
-# ------------------------------------------------------------------ sidebar filters
-with st.sidebar:
-    st.markdown(f'<div class="sb-brand">⚡ Grid<b>Pulse</b></div>'
-                f'<div style="color:#8792A2;font-size:12px;margin-bottom:14px">Energy market intelligence</div>',
+def ago(ts):
+    if pd.isna(ts):
+        return ""
+    s = (now - ts).total_seconds()
+    if s < 3600:
+        return f"{max(int(s // 60), 1)}m ago"
+    if s < 86400:
+        return f"{int(s // 3600)}h ago"
+    return ts.strftime("%d %b")
+
+
+def gw(v):
+    return f"{v / 1000:,.1f}".removesuffix(".0") + " GW" if v >= 1000 else f"{v:,.0f} MW"
+
+
+def trim(text, n):
+    text = text if isinstance(text, str) else ""
+    return text if len(text) <= n else text[:n].rsplit(" ", 1)[0].rstrip(",.;:") + "…"
+
+
+def gwt(mw):
+    return f"{mw / 1000:,.1f}".removesuffix(".0") + " GW"
+
+
+def cap_label(r):
+    parts = []
+    if r["capacity_mw"] > 0:
+        parts.append(gw(r["capacity_mw"]))
+    if r["capacity_mwh"] > 0:
+        parts.append(gw(r["capacity_mwh"]).replace("GW", "GWh").replace("MW", "MWh"))
+    return " / ".join(parts) or "—"
+
+
+# ================================================================== header
+def strip(frame):
+    if frame.empty:
+        return
+    items = "".join(
+        f'<a href="{esc(r.link)}" target="_blank"><b style="color:{SECTOR_COLORS.get(r.sectors[0], INK)}">'
+        f'{esc(r.sectors[0].upper())}</b>{esc(r.title[:95])}<span style="color:#9CA3AF">{ago(r.published)}</span></a>'
+        for r in frame.head(30).itertuples())
+    st.markdown(f'<div class="strip"><div class="track">{items}{items}</div></div>', unsafe_allow_html=True)
+
+
+strip(df_all)
+
+
+@st.fragment(run_every=60)
+def masthead():
+    age = time.time() - loaded_at
+    if age > REFRESH_SEC + 5:
+        st.rerun(scope="app")
+    ok = sum(s["ok"] for s in statuses)
+    who = esc(st.session_state.get("user", "Sign in"))
+    st.markdown(f'<div class="mast"><div class="l"><span class="dot"></span>LIVE · {int(age // 60)} min ago · '
+                f'{ok}/{len(statuses)} sources</div><div class="t">{BRAND} {BRAND_SUFFIX}</div>'
+                f'<div class="r"><span>{who}</span><a class="sub" href="{CONTACT}">Subscribe</a></div></div>',
                 unsafe_allow_html=True)
 
-    window = st.selectbox("Time window", ["Last 24 hours", "Last 3 days", "Last 7 days", "Last 30 days",
-                                          "Last 90 days", "All history", "Custom range"], index=2)
-    if window == "Custom range":
-        d = st.date_input("Date range", value=(datetime.now().date() - timedelta(days=14), datetime.now().date()))
-        start = pd.Timestamp(d[0], tz="UTC") if isinstance(d, tuple) and d else now - pd.Timedelta(days=14)
-        end = (pd.Timestamp(d[1], tz="UTC") + pd.Timedelta(days=1)) if isinstance(d, tuple) and len(d) == 2 else now
-    else:
-        days = {"Last 24 hours": 1, "Last 3 days": 3, "Last 7 days": 7, "Last 30 days": 30,
-                "Last 90 days": 90, "All history": 3650}[window]
-        start, end = now - pd.Timedelta(days=days), now + pd.Timedelta(days=1)
 
-    sector_opts = CORE_SECTORS + ["Grid", "Hydrogen", "General"]
-    sectors = st.multiselect("Sector", sector_opts, default=sector_opts)
-    type_opts = list(TYPE_COLORS)
-    types = st.multiselect("Content type", type_opts, default=type_opts)
+masthead()
+with st.container(key="navbar"):
+    page = st.radio("Section", PAGES, horizontal=True, label_visibility="collapsed", key="page")
 
+with st.container(key="appbar"):
+    a1, a2, a3, a4 = st.columns([1.35, 2.6, 2.3, 1.05], vertical_alignment="center")
+    a1.markdown(f'<div class="brandrow"><div class="logo">{LOGO}</div><div class="name">{BRAND} {BRAND_SUFFIX}</div></div>',
+                unsafe_allow_html=True)
+    q = a2.text_input("Search", placeholder="Search utility, RFP, company or market…", label_visibility="collapsed")
+    status = None
+    if page == "RFPs & Tenders":
+        status = a3.radio("Status", ["Open", "Closing ≤14d", "Closed", "All"], horizontal=True,
+                          label_visibility="collapsed", key="status")
+    export_slot = a4.empty()
+
+
+# ================================================================== sidebar: Refine results
+def win_count(days):
+    return int((df_all["published"] >= now - pd.Timedelta(days=days)).sum()) if not df_all.empty else 0
+
+
+with st.sidebar:
+    st.markdown('<div class="refine">Refine results</div>', unsafe_allow_html=True)
+    st.markdown('<div class="sec" style="border-top:none;padding-top:0">Timing</div>', unsafe_allow_html=True)
+    window = st.radio("Timing", list(WINDOWS), index=2, label_visibility="collapsed",
+                      format_func=lambda k: f"{k}  {win_count(WINDOWS[k])}")
+    base_w = df_all[df_all["published"] >= now - pd.Timedelta(days=WINDOWS[window])] if not df_all.empty else df_all
+
+    def tech_n(t):
+        return len(base_w) if t == "All technologies" else int(base_w["sectors"].apply(lambda v: t in v).sum()) \
+            if not base_w.empty else 0
+
+    st.markdown('<div class="sec">Technology</div>', unsafe_allow_html=True)
+    tech = st.radio("Technology", ["All technologies"] + TECHS, label_visibility="collapsed",
+                    format_func=lambda t: f"{t}  {tech_n(t)}")
+
+    st.markdown('<div class="sec">Markets</div>', unsafe_allow_html=True)
     all_regions = sorted({r for v in df_all.get("regions", []) for r in v}) if not df_all.empty else []
     regions = st.multiselect("Region", all_regions, placeholder="All regions")
-    country_pool = df_all if not regions else df_all[df_all["regions"].apply(lambda v: has_any(v, regions))]
-    country_counts = pd.Series([c for v in country_pool.get("countries", []) for c in v]).value_counts() \
-        if not country_pool.empty else pd.Series(dtype=int)
-    countries = st.multiselect("Country", list(country_counts.index), placeholder="All countries",
-                               format_func=lambda c: f"{c}  ({country_counts.get(c, 0)})")
+    pool = base_w if not regions else base_w[base_w["regions"].apply(lambda v: has_any(v, regions))]
+    ccount = pd.Series([c for v in pool.get("countries", []) for c in v]).value_counts() if not pool.empty else pd.Series(dtype=int)
+    countries = st.multiselect("Country", list(ccount.index), placeholder="All countries",
+                               format_func=lambda c: f"{c} ({ccount.get(c, 0)})")
 
-    q = st.text_input("Search", placeholder="e.g. SECI, FERC 1920, Tesla Megapack, hyperscale")
-    watch_raw = st.text_input("Watchlist (comma separated)", placeholder="NextEra, Adani, Fluence, AWS",
-                              help="Matching items are highlighted and counted in the KPI bar.")
+    st.markdown('<div class="sec">More filters</div>', unsafe_allow_html=True)
+    min_mw = st.number_input("Minimum size (MW or MWh)", min_value=0, value=0, step=50)
+    watch_raw = st.text_input("Watchlist", placeholder="NextEra, Adani, Fluence, AWS")
     watch = [w.strip().lower() for w in watch_raw.split(",") if w.strip()]
-    min_mw = st.number_input("Min. project size (MW or MWh)", min_value=0, value=0, step=50)
-
     src_opts = sorted(df_all["source"].unique()) if not df_all.empty else []
     sources = st.multiselect("Sources", src_opts, placeholder="All sources")
-
-    st.divider()
-    if st.button("↻  Refresh now", use_container_width=True):
+    st.write("")
+    if st.button("↻  Refresh data now", use_container_width=True):
         load_data.clear()
         st.rerun()
-    if st.session_state.get("authed"):
-        st.caption(f"Signed in as {st.session_state.get('user')}")
 
 
-# ------------------------------------------------------------------ apply filters
-df = df_all.copy()
+# ================================================================== filtering
+df = base_w.copy()
 if not df.empty:
-    df = df[(df["published"] >= start) & (df["published"] < end)]
-    if sectors:
-        df = df[df["sectors"].apply(lambda v: has_any(v, sectors))]
-    if types:
-        df = df[df["type"].isin(types)]
+    if tech != "All technologies":
+        df = df[df["sectors"].apply(lambda v: tech in v)]
     if regions:
         df = df[df["regions"].apply(lambda v: has_any(v, regions))]
     if countries:
@@ -856,405 +1306,396 @@ if not df.empty:
         for term in q.lower().split():
             df = df[blob.loc[df.index].str.contains(term, regex=False)]
     if min_mw:
-        df = df[(df["capacity_mw"].fillna(0) >= min_mw) | (df["capacity_mwh"].fillna(0) >= min_mw)]
-    df["watch"] = (df["title"].fillna("") + " " + df["summary"].fillna("")).str.lower().apply(
-        lambda t: [w for w in watch if w in t])
+        df = df[(df["capacity_mw"] >= min_mw) | (df["capacity_mwh"] >= min_mw)]
+    df = df.assign(watch=(df["title"].fillna("") + " " + df["summary"].fillna("")).str.lower()
+                   .apply(lambda t: [w for w in watch if w in t]))
+    df["size_mw"] = df[["capacity_mw", "capacity_mwh"]].max(axis=1)
 
 
-# ------------------------------------------------------------------ hero + live ticker
-@st.fragment(run_every=60)
-def hero():
-    age = time.time() - loaded_at
-    if age > REFRESH_SEC + 5:
-        st.rerun(scope="app")      # cache expired -> pull fresh data
-    ok = sum(s["ok"] for s in statuses)
-    mins = int(age // 60)
-    st.markdown(f"""<div class="hero"><div class="live"><span class="dot"></span>LIVE · updated {mins} min ago ·
-        {ok}/{len(statuses)} sources online</div>
-        <h1>Solar · BESS · Wind · Data Center intelligence</h1>
-        <p>News, RFPs, tenders and market regulation from {len(SOURCES)} feeds across the US, India, Europe and beyond —
-        tagged by sector, country and project size, refreshed every {REFRESH_SEC // 60} minutes.</p></div>""",
-                unsafe_allow_html=True)
+def of_type(*types):
+    return df[df["type"].isin(types)] if not df.empty else df
 
 
-hero()
+# ================================================================== components
+def kpis(items):
+    cells = "".join(f'<div><div class="v{" red" if red else ""}">{v}</div><div class="k">{k}</div></div>' for v, k, red in items)
+    st.markdown(f'<div class="kpis">{cells}</div>', unsafe_allow_html=True)
 
 
-def ticker(frame):
+def hbars(title, items):
+    if not items:
+        return f"<div><h6>{title}</h6><p>No data in view.</p></div>"
+    top = max(v for _, v, _ in items) or 1
+    rows = "".join(
+        f'<div class="hb"><span class="lab" title="{esc(lab)}">{esc(lab)}</span><div class="trk"><i style="width:{v / top * 100:.0f}%;'
+        f'background:{RED if i == 0 else INK}"></i></div><span class="val">{disp}</span></div>'
+        for i, (lab, v, disp) in enumerate(items))
+    return f"<div><h6>{title}</h6>{rows}</div>"
+
+
+def stack(title, frame):
+    counts = {t: int(frame["sectors"].apply(lambda v, t=t: t in v).sum()) for t in TECHS + ["General"]} if not frame.empty else {}
+    counts = {k: v for k, v in counts.items() if v}
+    total = sum(counts.values()) or 1
+    segs = "".join(f'<div style="flex:{v};background:{SECTOR_COLORS[k]};color:{"#111" if k in ("Hydrogen", "General", "Grid") else "#fff"}"'
+                   f' title="{k}: {v}">{v if v / total > .04 else ""}</div>' for k, v in counts.items())
+    leg = "".join(f'<span><i style="background:{SECTOR_COLORS[k]}"></i>{k}</span>' for k in counts)
+    return f'<div><h6>{title}</h6><div class="stack">{segs or "<div style=flex:1;background:#ECEDEF></div>"}</div><div class="legend">{leg}</div></div>'
+
+
+def columns_chart(title, items, hi=0):
+    top = max([v for _, v in items] + [1])
+    cols = "".join(f'<div><b>{v}</b><i style="height:{max(v / top * 100, 4):.0f}px;background:{RED if i == hi else "#6B7280"}"></i>'
+                   f'<span>{esc(lab)}</span></div>' for i, (lab, v) in enumerate(items))
+    return f'<div><h6>{title}</h6><div class="cols">{cols}</div></div>'
+
+
+def market_counts(frame, n=5):
     if frame.empty:
-        return
-    items = "".join(
-        f'<a href="{html.escape(r.link)}" target="_blank"><i style="background:{SECTOR_COLORS.get(r.sectors[0], INDIGO)}"></i>'
-        f'{html.escape(r.title)}<span style="color:#8792A2;font-weight:500">&nbsp;· {html.escape(str(r.publisher))}</span></a>'
-        for r in frame.head(25).itertuples())
-    st.markdown(f'<div class="ticker"><div class="tag"><span class="dot"></span>LATEST</div>'
-                f'<div class="viewport"><div class="track">{items}{items}</div></div></div>', unsafe_allow_html=True)
+        return []
+    s = pd.Series([c for v in frame["countries"] for c in v if c != "Global"]).value_counts().head(n)
+    return [(k, int(v), f"{v}") for k, v in s.items()]
 
 
-ticker(df_all)
-
-if df_all.empty:
-    st.warning("No data yet — every source is unreachable from this server. Check the **Sources** health table "
-               "below; on Streamlit Cloud this normally resolves on the next refresh.")
-
-
-def kpi(col, label, value, sub, color):
-    col.markdown(f'<div class="kpi"><div class="label">{label}</div><div class="value">{value}</div>'
-                 f'<div class="sub">{sub}</div><div class="bar" style="background:{color}"></div></div>',
-                 unsafe_allow_html=True)
-
-
-def n_last(frame, hours):
-    return int((frame["published"] >= now - pd.Timedelta(hours=hours)).sum()) if not frame.empty else 0
-
-
-k = st.columns(6)
-rfp = df[df["type"] == "RFP / Tender"] if not df.empty else df
-reg = df[df["type"] == "Policy & Regulation"] if not df.empty else df
-kpi(k[0], "Signals in view", f"{len(df):,}", f"{n_last(df, 24)} in last 24h", INDIGO)
-kpi(k[1], "RFPs & tenders", f"{len(rfp):,}", f"{n_last(rfp, 72)} in last 72h", TYPE_COLORS["RFP / Tender"])
-kpi(k[2], "Regulatory moves", f"{len(reg):,}", f"{n_last(reg, 72)} in last 72h", TYPE_COLORS["Policy & Regulation"])
-tender_gw = rfp["capacity_mw"].fillna(0).sum() / 1000 if not rfp.empty else 0
-tender_gwh = rfp["capacity_mwh"].fillna(0).sum() / 1000 if not rfp.empty else 0
-kpi(k[3], "Tendered capacity", f"{tender_gw:,.1f} GW", f"+ {tender_gwh:,.1f} GWh storage", SECTOR_COLORS["Solar"])
-n_c = len({c for v in df.get("countries", []) for c in v if c != "Global"}) if not df.empty else 0
-kpi(k[4], "Countries", f"{n_c}", "with activity in window", SECTOR_COLORS["Wind"])
-n_watch = int(df["watch"].apply(bool).sum()) if not df.empty else 0
-kpi(k[5], "Watchlist hits", f"{n_watch}", ", ".join(watch[:3]) or "add names in sidebar", SECTOR_COLORS["Data Center"])
-st.write("")
-
-
-# ------------------------------------------------------------------ renderers
-def ago(ts):
-    if pd.isna(ts):
-        return ""
-    s = (now - ts).total_seconds()
-    if s < 3600:
-        return f"{max(int(s // 60), 1)} min ago"
-    if s < 86400:
-        return f"{int(s // 3600)} h ago"
-    return ts.strftime("%d %b %Y")
-
-
-def pill(text, color, solid=False):
-    if solid:
-        return f'<span class="pill" style="background:{color};color:#fff">{html.escape(text)}</span>'
-    return f'<span class="pill" style="background:{color}1A;color:{color};border:1px solid {color}40">{html.escape(text)}</span>'
-
-
-def card(r):
-    is_new = (now - r["published"]) < pd.Timedelta(hours=6) if pd.notna(r["published"]) else False
-    pills = pill(r["type"], TYPE_COLORS.get(r["type"], "#64748B"), solid=True)
-    pills += "".join(pill(s, SECTOR_COLORS.get(s, "#94A3B8")) for s in r["sectors"])
-    pills += "".join(f'<span class="pill o">📍 {html.escape(c)}</span>' for c in r["countries"][:4])
-    if r.get("capacity"):
-        pills += f'<span class="pill cap">⚡ {html.escape(r["capacity"])}</span>'
-    if pd.notna(r.get("deadline")):
-        pills += f'<span class="pill cap">⏳ Due {r["deadline"]:%d %b %Y}</span>'
-    for w in r.get("watch", []) or []:
-        pills += f'<span class="pill watch">★ {html.escape(w)}</span>'
-    summary = html.escape(r["summary"] or "") if isinstance(r["summary"], str) else ""
-    return (f'<div class="card"><a class="t" href="{html.escape(r["link"])}" target="_blank">{html.escape(r["title"])}</a>'
-            f'{"<span class=new>NEW</span>" if is_new else ""}'
-            f'<div class="meta">{html.escape(str(r["publisher"]))} · {ago(r["published"])} · via {html.escape(r["source"])}</div>'
-            f'{f"<div class=sum>{summary}</div>" if summary else ""}<div>{pills}</div></div>')
-
-
-def feed(frame, key):
+def market_gw(frame, n=5):
     if frame.empty:
-        st.info("Nothing matches these filters yet. Widen the time window or clear a filter.")
+        return []
+    x = frame[["countries", "size_mw"]].explode("countries").groupby("countries")["size_mw"].sum().div(1000)
+    x = x[(x > 0) & (x.index != "Global")].sort_values(ascending=False).head(n)
+    return [(k, float(v), f"{v:,.1f}G") for k, v in x.items()]
+
+
+def by_day(frame, days=7):
+    out = []
+    for d in range(days - 1, -1, -1):
+        day = (now - pd.Timedelta(days=d)).normalize()
+        n = int(((frame["published"] >= day) & (frame["published"] < day + pd.Timedelta(days=1))).sum()) if not frame.empty else 0
+        out.append(("Today" if d == 0 else day.strftime("%a"), n))
+    return out, days - 1
+
+
+def overview(left, mid, right):
+    st.markdown(f'<div class="ov">{left}{mid}{right}</div>', unsafe_allow_html=True)
+
+
+def tags(r):
+    t = "".join(f'<span class="tag"><i style="background:{SECTOR_COLORS.get(s, "#999")}"></i>{esc(s)}</span>' for s in r["sectors"])
+    return t
+
+
+def news_table(frame, key, mode="news"):
+    if frame.empty:
+        st.info("Nothing matches these filters. Widen the timing or clear a filter in **Refine results**.")
         return
     pages = max(1, -(-len(frame) // PAGE_SIZE))
-    c1, c2 = st.columns([4, 1])
-    c1.caption(f"{len(frame):,} items · newest first")
-    page = c2.number_input("Page", 1, pages, 1, key=f"pg_{key}", label_visibility="collapsed") if pages > 1 else 1
-    chunk = frame.iloc[(page - 1) * PAGE_SIZE: page * PAGE_SIZE]
-    st.markdown("".join(card(r) for _, r in chunk.iterrows()), unsafe_allow_html=True)
+    pg = st.session_state.get(f"pg_{key}", 1)
+    pg = min(pg, pages)
+    chunk = frame.iloc[(pg - 1) * PAGE_SIZE: pg * PAGE_SIZE]
+    if mode == "rfp":
+        head = "<tr><th style='width:120px'>Deadline ▲</th><th>Solicitation</th><th style='width:170px'>Tech</th>" \
+               "<th style='width:170px'>Market</th><th style='width:130px'>Capacity</th></tr>"
+    else:
+        head = "<tr><th style='width:110px'>Published</th><th>Headline</th><th style='width:170px'>Tech</th>" \
+               "<th style='width:170px'>Market</th><th style='width:160px'>Type</th></tr>"
+    body = []
+    for _, r in chunk.iterrows():
+        new = '<span class="new">NEW</span>' if (now - r["published"]) < pd.Timedelta(hours=6) else ""
+        w = "".join(f'<span class="watch">★ {esc(x)}</span>' for x in (r.get("watch") or []))
+        summ = f'<div class="sum">{esc(trim(r["summary"], 230))}</div>' if isinstance(r["summary"], str) and r["summary"] \
+            and r["summary"][:40].lower() != r["title"][:40].lower() else ""
+        title = (f'<a class="tt" href="{esc(r["link"])}" target="_blank">{esc(r["title"])}</a>{new}'
+                 f'<div class="sm">{w}{esc(str(r["publisher"]))} · {ago(r["published"])}</div>{summ}')
+        market = esc(", ".join(r["countries"][:3]))
+        if mode == "rfp":
+            if pd.notna(r["deadline"]):
+                hot = " hot" if r["deadline"] - now < pd.Timedelta(days=14) else ""
+                first = f'<div class="dl{hot}">{r["deadline"]:%b %d}</div><div class="sm">{r["deadline"]:%Y}</div>'
+            else:
+                first = f'<div class="dl">TBD</div><div class="sm">posted {r["published"]:%b %d}</div>'
+            last = f'<div class="cap">{cap_label(r)}</div>'
+        else:
+            first = f'<div class="dl">{r["published"]:%b %d}</div><div class="sm">{r["published"]:%H:%M} UTC</div>'
+            last = f'<span class="kick" style="color:{TYPE_COLORS.get(r["type"], INK)}">{esc(r["type"])}</span>'
+        body.append(f"<tr><td>{first}</td><td>{title}</td><td>{tags(r)}</td><td>{market}</td><td>{last}</td></tr>")
+    st.markdown(f'<table class="ptable"><thead>{head}</thead><tbody>{"".join(body)}</tbody></table>', unsafe_allow_html=True)
     if pages > 1:
-        st.caption(f"Page {page} of {pages}")
+        c1, c2 = st.columns([5, 1], vertical_alignment="center")
+        c1.caption(f"Showing {(pg - 1) * PAGE_SIZE + 1}–{min(pg * PAGE_SIZE, len(frame))} of {len(frame):,}")
+        c2.number_input("Page", 1, pages, pg, key=f"pg_{key}", label_visibility="collapsed")
 
 
-def export(frame, name):
-    if frame.empty:
+def csv_export(frame, name, label="Export CSV"):
+    if frame is None or frame.empty:
         return
     out = frame.copy()
     for c in ("sectors", "countries", "regions", "watch"):
         if c in out:
             out[c] = out[c].apply(lambda v: ", ".join(v) if isinstance(v, list) else v)
-    cols = [c for c in ["published", "title", "type", "sectors", "countries", "regions", "capacity", "deadline",
-                        "publisher", "source", "link", "summary"] if c in out]
-    st.download_button(f"⬇ Export {len(out):,} rows (CSV)", out[cols].to_csv(index=False).encode(),
-                       file_name=f"gridpulse_{name}_{datetime.now():%Y%m%d_%H%M}.csv", mime="text/csv")
+    cols = [c for c in ["published", "title", "type", "sectors", "countries", "capacity_mw", "capacity_mwh", "deadline",
+                        "publisher", "link", "summary"] if c in out]
+    export_slot.download_button(f"⤓  {label}", out[cols].to_csv(index=False).encode(),
+                                file_name=f"{BRAND.lower()}_{name}_{datetime.now():%Y%m%d}.csv", mime="text/csv",
+                                use_container_width=True)
 
 
-def explode(frame, col, name):
-    return frame[["id", "published", col]].explode(col).rename(columns={col: name})
+def excel_export(frame, name):
+    if frame is None or frame.empty:
+        return
+    out = frame.copy()
+    for c in ("sectors", "countries", "regions"):
+        out[c] = out[c].apply(", ".join)
+    for c in ("published", "deadline"):
+        out[c] = pd.to_datetime(out[c], utc=True).dt.tz_localize(None)
+    out = out.rename(columns={"deadline": "Bid due", "title": "Solicitation", "sectors": "Technology",
+                              "countries": "Market", "capacity_mw": "MW", "capacity_mwh": "MWh", "publisher": "Source",
+                              "published": "Published", "link": "Link"})
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as xw:
+        out[["Bid due", "Solicitation", "Technology", "Market", "MW", "MWh", "Published", "Source", "Link"]] \
+            .to_excel(xw, index=False, sheet_name="Pipeline")
+        ws = xw.sheets["Pipeline"]
+        for col, width in zip("ABCDEFGHI", [14, 80, 22, 22, 10, 10, 18, 24, 60]):
+            ws.column_dimensions[col].width = width
+    export_slot.download_button("⤓  Pipeline Excel", buf.getvalue(), use_container_width=True,
+                                file_name=f"{BRAND.lower()}_{name}_{datetime.now():%Y%m%d}.xlsx",
+                                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
 
-_PF = FONT_STACK.replace("'", "")
-PLOT_LAYOUT = dict(
-    font=dict(family=_PF, color=INK, size=12.5), plot_bgcolor="#fff", paper_bgcolor="#fff",
-    margin=dict(l=14, r=14, t=54, b=14), hoverlabel=dict(font=dict(family=_PF)),
-    legend=dict(orientation="h", y=-0.16, x=0, title=None),
-)
+def heading(title, sub):
+    st.markdown(f'<div class="h2">{title}</div><div class="h2sub">{sub}</div>', unsafe_allow_html=True)
 
 
-def styled(fig, height=340, **kw):
-    fig.update_layout(**PLOT_LAYOUT)
-    fig.update_layout(title=dict(font=dict(size=15, color=INK, family=_PF), x=0.02, xanchor="left"))
-    fig.update_xaxes(showgrid=False, linecolor="#E3E8EE", title=None)
-    fig.update_yaxes(gridcolor="#F1F5F9", zeroline=False, title=None)
-    fig.update_layout(height=height, **kw)
-    return fig
-
-
-def time_bins(frame):
-    span = (frame["published"].max() - frame["published"].min()).total_seconds() / 86400
-    return "D" if span >= 4 else ("6h" if span >= 1 else "h")
-
-
-def fmt_cap(v, unit):
-    if v >= 1000:
-        return f"{v / 1000:,.1f}".removesuffix(".0"), f"G{unit}"
-    return f"{v:,.0f}", f"M{unit}"
-
-
-def pick_headlines(frame, n=3):
-    recent = frame[frame["published"] >= now - pd.Timedelta(days=3)]
-    if len(recent) < n:
-        recent = frame
-    age_days = (now - recent["published"]).dt.total_seconds() / 86400
-    size = (recent["capacity_mw"].fillna(0) + recent["capacity_mwh"].fillna(0)).clip(upper=5000) / 1000
-    score = (recent["type"].eq("RFP / Tender") * 3 + recent["type"].isin(["Policy & Regulation", "Deals & Finance"]) * 1.5
-             + size - age_days)
-    order = list(score.sort_values(ascending=False).index)
+def pick_top(frame, n=3):
+    if frame.empty:
+        return frame
+    age = (now - frame["published"]).dt.total_seconds() / 3600
+    score = frame["size_mw"].clip(upper=5000) / 1000 + frame["type"].isin(["RFP / Tender", "Policy & Regulation"]) * 2 - age / 12
     picked, seen = [], set()
-    for idx in order:                      # one headline per sector first
-        sec = recent.at[idx, "sectors"][0]
-        if sec not in seen:
+    for idx in score.sort_values(ascending=False).index:
+        s = frame.at[idx, "sectors"][0]
+        if s not in seen:
             picked.append(idx)
-            seen.add(sec)
+            seen.add(s)
         if len(picked) == n:
             break
-    for idx in order:
-        if len(picked) >= n:
-            break
-        if idx not in picked:
-            picked.append(idx)
-    return recent.loc[picked]
+    return frame.loc[picked]
 
 
-def headline_card(r):
-    sec = r["sectors"][0]
-    color = SECTOR_COLORS.get(sec, INDIGO)
-    if r["capacity_mw"] > 0:
-        num, unit = fmt_cap(r["capacity_mw"], "W")
-    elif r["capacity_mwh"] > 0:
-        num, unit = fmt_cap(r["capacity_mwh"], "Wh")
+def top_stories(frame):
+    top = pick_top(frame)
+    if top.empty:
+        return
+    cells = []
+    for i, (_, r) in enumerate(top.iterrows()):
+        big = f'<div class="big">{cap_label(r)}</div>' if r["size_mw"] > 0 else ""
+        summ = f"<p>{esc(trim(r['summary'], 260))}</p>" if i == 0 and isinstance(r["summary"], str) else ""
+        cells.append(f'<div class="{"lead" if i == 0 else "side"}"><span class="kick" style="color:{RED}">'
+                     f'{esc(r["type"])} · {esc(r["sectors"][0])}</span><a href="{esc(r["link"])}" target="_blank">'
+                     f'{esc(r["title"])}</a>{summ}{big}<div class="m">{esc(str(r["publisher"]))} · '
+                     f'{esc(", ".join(r["countries"][:2]))} · {ago(r["published"])}</div></div>')
+    st.markdown(f'<div class="stories">{"".join(cells)}</div>', unsafe_allow_html=True)
+
+
+# ================================================================== pages
+if df_all.empty:
+    st.warning("No data yet — sources are unreachable from this server. See **Sources** for details.")
+
+if page == "Live News":
+    n24 = int((df["published"] >= now - pd.Timedelta(hours=24)).sum()) if not df.empty else 0
+    rfp = of_type("RFP / Tender")
+    kpis([(f"{len(df):,}", "Signals in view", False), (f"{n24:,}", "New in last 24h", True),
+          (gwt(rfp['size_mw'].sum()) if not rfp.empty else "0 GW", "Tendered capacity", False),
+          (f"{len({c for v in df.get('countries', []) for c in v if c != 'Global'})}", "Markets", False),
+          (f"{int(df['watch'].apply(bool).sum()) if not df.empty else 0}", "Watchlist hits", False)])
+    days, hi = by_day(df)
+    overview(hbars("Signals by market", market_counts(df)), stack("Technology coverage", df),
+             columns_chart("Activity · last 7 days", days, hi))
+    top_stories(df)
+    heading("Live news", f"{len(df):,} signals · newest first · select a headline to open the source")
+    csv_export(df, "news")
+    news_table(df, "news")
+
+elif page == "RFPs & Tenders":
+    rfp = of_type("RFP / Tender")
+    if not rfp.empty:
+        dl = rfp["deadline"]
+        is_open = (dl >= now) | (dl.isna() & (rfp["published"] >= now - pd.Timedelta(days=45)))
+        closing = dl.notna() & (dl >= now) & (dl <= now + pd.Timedelta(days=14))
+        n_open, n_close = int(is_open.sum()), int(closing.sum())
+        rfp = {"Open": rfp[is_open], "Closing ≤14d": rfp[closing], "Closed": rfp[~is_open], "All": rfp}[status]
+        rfp = rfp.assign(_d=rfp["deadline"].fillna(pd.Timestamp.max.tz_localize("UTC"))).sort_values(["_d", "published"],
+                                                                                                    ascending=[True, False])
     else:
-        num, unit = html.escape(sec), html.escape(", ".join(r["countries"][:2]))
-    return (f'<div class="headline"><div class="art" style="background:linear-gradient(135deg,{color} 0%,'
-            f'{color}CC 45%,#0A2540 125%)">'
-            f'<span class="lab">{html.escape(r["type"].upper())}</span>'
-            f'<span class="big" style="position:absolute;right:-14px;top:-14px;width:150px;height:150px;color:rgba(255,255,255,.25)">'
-            f'{SECTOR_ICONS.get(sec, SECTOR_ICONS["General"]).replace("<svg ", "<svg width=150 height=150 ")}</span>'
-            f'<div class="num">{num}<small>{unit}</small></div></div>'
-            f'<div class="body"><a href="{html.escape(r["link"])}" target="_blank">{html.escape(r["title"])}</a>'
-            f'<div class="m">{html.escape(str(r["publisher"]))} · {ago(r["published"])} · 📍 '
-            f'{html.escape(", ".join(r["countries"][:3]))}</div></div></div>')
+        n_open = n_close = 0
+    kpis([(f"{n_open}", "Open RFPs", False), (f"{n_close}", "Closing ≤14d", True),
+          (gwt(rfp['size_mw'].sum()) if not rfp.empty else "0 GW", "Disclosed target capacity", False),
+          (f"{len({c for v in rfp.get('countries', []) for c in v})}" if not rfp.empty else "0", "Markets", False),
+          (f"{int(rfp['sectors'].apply(lambda v: 'BESS' in v).sum()) if not rfp.empty else 0}", "Storage eligible", False)])
+    months = []
+    if not rfp.empty:
+        start = now.normalize().replace(day=1)
+        for k in range(5):
+            m0 = start + pd.DateOffset(months=k)
+            m1 = m0 + pd.DateOffset(months=1)
+            months.append((m0.strftime("%b"), int(((rfp["deadline"] >= m0) & (rfp["deadline"] < m1)).sum())))
+        months.append(("TBD", int(rfp["deadline"].isna().sum())))
+    overview(hbars("Disclosed targets by market (GW)", market_gw(rfp) if not rfp.empty else []),
+             stack("Technology coverage", rfp), columns_chart("Deadlines by month", months or [("—", 0)], 0))
+    heading("RFP pipeline", f"{len(rfp):,} {status.lower() if status != 'All' else ''} opportunities · tenders, RfS, RFPs, "
+                            "EOIs and auctions · select a bid to open the notice")
+    excel_export(rfp, "rfp_pipeline")
+    news_table(rfp, "rfp", mode="rfp")
 
-
-def sector_icon(sec):
-    c = SECTOR_COLORS.get(sec, INDIGO)
-    return (f'<span class="secicon" style="background:{c}1A;color:{c}">'
-            f'{SECTOR_ICONS.get(sec, SECTOR_ICONS["General"])}</span>')
-
-
-# ------------------------------------------------------------------ tabs
-t_feed, t_rfp, t_reg, t_deal, t_ana, t_src = st.tabs(
-    ["📰  Live Feed", "📑  RFPs & Tenders", "⚖️  Regulation", "💰  Deals & PPAs", "📊  Analytics", "🛰  Sources"])
-
-with t_feed:
-    if not df.empty:
-        st.markdown('<div class="section-title">Top headlines</div>', unsafe_allow_html=True)
-        heads = pick_headlines(df)
-        for col, (_, r) in zip(st.columns(3), heads.iterrows()):
-            col.markdown(headline_card(r), unsafe_allow_html=True)
-        st.write("")
-
-        g1, g2, g3 = st.columns([1.7, 1, 1.1])
-        sx = explode(df, "sectors", "sector")
-        sx["t"] = sx["published"].dt.tz_convert(None).dt.floor(time_bins(df))
-        vol = sx.groupby(["t", "sector"]).size().reset_index(name="items")
-        fig = px.area(vol, x="t", y="items", color="sector", color_discrete_map=SECTOR_COLORS,
-                      line_shape="spline", title="Market pulse · signals over time")
-        g1.plotly_chart(styled(fig), use_container_width=True)
-        mix = sx.groupby("sector").size().reset_index(name="items")
-        fig = px.pie(mix, names="sector", values="items", hole=0.68, color="sector",
-                     color_discrete_map=SECTOR_COLORS, title="Sector share")
-        fig.update_traces(textinfo="percent", textfont_size=11, marker=dict(line=dict(color="#fff", width=2)))
-        fig.add_annotation(text=f"<b>{len(df):,}</b><br><span style='font-size:11px'>signals</span>",
-                           showarrow=False, font=dict(size=20, color=INK, family=_PF))
-        g2.plotly_chart(styled(fig, showlegend=False), use_container_width=True)
-        cx = explode(df, "countries", "country")
-        cx = cx[cx["country"] != "Global"].groupby("country").size().nlargest(8).sort_values().reset_index(name="items")
-        fig = px.bar(cx, x="items", y="country", orientation="h", title="Hottest markets", text="items",
-                     color="items", color_continuous_scale=["#C7D2FE", INDIGO, "#1A1F71"])
-        fig.update_traces(textposition="outside", cliponaxis=False, marker_line_width=0)
-        g3.plotly_chart(styled(fig, coloraxis_showscale=False), use_container_width=True)
-
-        st.markdown('<div class="section-title">Today\'s brief</div>', unsafe_allow_html=True)
-        cols = st.columns(4)
-        for col, sec in zip(cols, CORE_SECTORS):
-            top = df[df["sectors"].apply(lambda v, s=sec: s in v)].head(5)
-            links = "".join(f'<a href="{html.escape(r.link)}" target="_blank">{html.escape(r.title)}'
-                            f'<br><span>{html.escape(str(r.publisher))} · {ago(r.published)}</span></a>'
-                            for r in top.itertuples()) or '<span>No items in window</span>'
-            col.markdown(f'<div class="brief"><h4 style="color:{SECTOR_COLORS[sec]}">{sector_icon(sec)}{sec}</h4>{links}</div>',
-                         unsafe_allow_html=True)
-        st.write("")
-    st.markdown('<div class="section-title">All signals</div>', unsafe_allow_html=True)
-    export(df, "feed")
-    feed(df, "feed")
-
-with t_rfp:
-    st.markdown('<div class="section-title">RFP, tender & auction tracker</div>', unsafe_allow_html=True)
-    st.caption("Tenders, RfS, RFPs, EOIs, auction rounds and bid results for Solar, BESS, Wind and Data Center power — "
-               "from SECI, NTPC, state DISCOMs, US utilities and global auction programs.")
-    if rfp.empty:
-        st.info("No tenders match these filters.")
+elif page in ("Regulation", "Deals & PPAs"):
+    frame = of_type("Policy & Regulation") if page == "Regulation" else of_type("Deals & Finance", "Projects")
+    n72 = int((frame["published"] >= now - pd.Timedelta(hours=72)).sum()) if not frame.empty else 0
+    label = "Regulatory moves" if page == "Regulation" else "Deals & milestones"
+    kpis([(f"{len(frame):,}", label, False), (f"{n72}", "New in last 72h", True),
+          (gwt(frame['size_mw'].sum()) if not frame.empty else "0 GW", "Disclosed capacity", False),
+          (f"{len({c for v in frame.get('countries', []) for c in v if c != 'Global'})}" if not frame.empty else "0", "Markets", False),
+          (f"{frame['source'].nunique() if not frame.empty else 0}", "Sources", False)])
+    days, hi = by_day(frame)
+    overview(hbars(f"{label} by market", market_counts(frame)), stack("Technology coverage", frame),
+             columns_chart("Activity · last 7 days", days, hi))
+    if page == "Regulation":
+        heading("Market regulation & policy", "FERC, CERC, MNRE, state PUCs, Ofgem, EU — interconnection, large-load tariffs, "
+                                              "ALMM, tax credits, duties, auction design and market rules")
     else:
-        m = st.columns(4)
-        for col, sec in zip(m, CORE_SECTORS):
-            sub = rfp[rfp["sectors"].apply(lambda v, s=sec: s in v)]
-            kpi(col, f"{sec} tenders", len(sub), f"{sub['capacity_mw'].sum() / 1000:,.1f} GW · "
-                f"{sub['capacity_mwh'].sum() / 1000:,.1f} GWh", SECTOR_COLORS[sec])
-        st.write("")
-        p1, p2 = st.columns([1.8, 1])
-        pipe = rfp[(rfp["capacity_mw"] > 0) | (rfp["capacity_mwh"] > 0)].copy()
-        if not pipe.empty:
-            pipe["size_mw"] = pipe[["capacity_mw", "capacity_mwh"]].max(axis=1)
-            pipe["sector"] = pipe["sectors"].str[0]
-            pipe["where"] = pipe["countries"].apply(", ".join)
-            fig = px.scatter(pipe, x="published", y="size_mw", size="size_mw", color="sector", size_max=46,
-                             color_discrete_map=SECTOR_COLORS, log_y=True, title="Tender pipeline · size vs. date",
-                             hover_name="title", hover_data={"where": True, "capacity": True, "size_mw": False,
-                                                             "published": "|%d %b %Y", "sector": False})
-            fig.update_traces(marker=dict(opacity=.8, line=dict(width=1, color="#fff")))
-            p1.plotly_chart(styled(fig, 380, yaxis_title="MW / MWh (log)"), use_container_width=True)
-            byc = explode(pipe, "countries", "country").merge(pipe[["id", "size_mw"]], on="id")
-            byc = byc.groupby("country")["size_mw"].sum().div(1000).nlargest(10).sort_values().reset_index()
-            fig = px.bar(byc, x="size_mw", y="country", orientation="h", title="Tendered GW by country",
-                         text=byc["size_mw"].map(lambda v: f"{v:,.1f}"), color_discrete_sequence=["#F59E0B"])
-            fig.update_traces(textposition="outside", cliponaxis=False)
-            p2.plotly_chart(styled(fig, 380), use_container_width=True)
-        view = st.radio("View", ["Table", "Cards"], horizontal=True, label_visibility="collapsed")
-        if view == "Table":
-            tbl = rfp.assign(
-                Sector=rfp["sectors"].apply(", ".join), Country=rfp["countries"].apply(", ".join),
-                MW=rfp["capacity_mw"].where(rfp["capacity_mw"] > 0), MWh=rfp["capacity_mwh"].where(rfp["capacity_mwh"] > 0),
-            )[["published", "title", "Sector", "Country", "MW", "MWh", "deadline", "publisher", "link"]]
-            st.dataframe(
-                tbl, hide_index=True, use_container_width=True, height=620,
-                column_config={
-                    "published": st.column_config.DatetimeColumn("Published", format="DD MMM YYYY HH:mm"),
-                    "title": st.column_config.TextColumn("Tender / RFP", width="large"),
-                    "MW": st.column_config.NumberColumn("MW", format="%.0f"),
-                    "MWh": st.column_config.NumberColumn("MWh", format="%.0f"),
-                    "deadline": st.column_config.DatetimeColumn("Bid due", format="DD MMM YYYY"),
-                    "publisher": "Source",
-                    "link": st.column_config.LinkColumn("Open", display_text="↗"),
-                })
-        else:
-            feed(rfp, "rfp")
-        export(rfp, "rfps")
+        heading("Deals, PPAs & project milestones", "M&A, financing, offtake and PPAs, commissioning and construction")
+    csv_export(frame, page.split()[0].lower())
+    news_table(frame, page)
 
-with t_reg:
-    st.markdown('<div class="section-title">Market regulation & policy</div>', unsafe_allow_html=True)
-    st.caption("FERC, CERC, MNRE, state PUCs, Ofgem, EU and national policy: interconnection, large-load tariffs, "
-               "ALMM, tax credits, duties, auction design and market rules.")
-    export(reg, "regulation")
-    feed(reg, "reg")
+elif page == "Analytics":
+    _PF = FONT_STACK.replace("'", "")
+    MONO = {**SECTOR_COLORS}
 
-with t_deal:
-    deals = df[df["type"].isin(["Deals & Finance", "Projects"])] if not df.empty else df
-    st.markdown('<div class="section-title">Deals, PPAs, financing & project milestones</div>', unsafe_allow_html=True)
-    export(deals, "deals")
-    feed(deals, "deals")
+    def styled(fig, height=360, **kw):
+        fig.update_layout(font=dict(family=_PF, color=INK, size=13), plot_bgcolor="#fff", paper_bgcolor="#fff",
+                          margin=dict(l=14, r=14, t=56, b=14), legend=dict(orientation="h", y=-0.15, x=0, title=None),
+                          title=dict(font=dict(size=13, color="#374151", family=_PF), x=0.01, xanchor="left"),
+                          hoverlabel=dict(font=dict(family=_PF)))
+        fig.update_xaxes(showgrid=False, linecolor=LINE, title=None)
+        fig.update_yaxes(gridcolor="#F1F2F4", zeroline=False, title=None)
+        fig.update_layout(height=height, **kw)
+        return fig
 
-with t_ana:
+    def up(t):
+        return t.upper()
+
     if df.empty:
         st.info("No data in the current filter window.")
     else:
-        layout = {}
-        sec_x = explode(df, "sectors", "sector")
-        sec_x["day"] = sec_x["published"].dt.tz_convert(None).dt.floor("D")
-        daily = sec_x.groupby(["day", "sector"]).size().reset_index(name="items")
-        fig = px.bar(daily, x="day", y="items", color="sector", color_discrete_map=SECTOR_COLORS,
-                     title="Signal volume by sector")
-        styled(fig, bargap=0.15, xaxis_title=None, yaxis_title=None)
-        st.plotly_chart(fig, use_container_width=True)
+        kpis([(f"{len(df):,}", "Signals", False), (f"{len(of_type('RFP / Tender')):,}", "RFPs & tenders", True),
+              (f"{len(of_type('Policy & Regulation')):,}", "Regulatory moves", False),
+              (f"{len(of_type('Deals & Finance')):,}", "Deals", False),
+              (f"{df['publisher'].nunique()}", "Publishers", False)])
+        st.write("")
+        sx = df[["id", "published", "sectors"]].explode("sectors").rename(columns={"sectors": "sector"})
+        span = (df["published"].max() - df["published"].min()).total_seconds() / 86400
+        sx["t"] = sx["published"].dt.tz_convert(None).dt.floor("D" if span >= 4 else "6h")
+        vol = sx.groupby(["t", "sector"]).size().reset_index(name="items")
+        fig = px.bar(vol, x="t", y="items", color="sector", color_discrete_map=MONO, title=up("Signal volume by technology"))
+        st.plotly_chart(styled(fig, bargap=.25), use_container_width=True)
 
-        a, b = st.columns(2)
-        ctry = explode(df, "countries", "country")
-        ctry = ctry[ctry["country"] != "Global"].groupby("country").size().reset_index(name="items")
-        if not ctry.empty:
-            fig = px.choropleth(ctry, locations="country", locationmode="country names", color="items",
-                                color_continuous_scale=["#EEF2FF", "#A5B4FC", INDIGO, "#1A1F71"],
-                                title="Where the activity is")
-            styled(fig, geo=dict(showframe=False, showcoastlines=False, projection_type="natural earth"))
-            a.plotly_chart(fig, use_container_width=True)
-            top = ctry.sort_values("items", ascending=True).tail(15)
-            fig = px.bar(top, x="items", y="country", orientation="h", title="Top countries",
-                         color_discrete_sequence=[INDIGO])
-            styled(fig, xaxis_title=None, yaxis_title=None)
-            b.plotly_chart(fig, use_container_width=True)
+        c1, c2 = st.columns(2)
+        cx = df[["id", "countries"]].explode("countries").rename(columns={"countries": "country"})
+        cx = cx[cx["country"] != "Global"].groupby("country").size().reset_index(name="items")
+        if not cx.empty:
+            fig = px.choropleth(cx, locations="country", locationmode="country names", color="items",
+                                color_continuous_scale=["#FDECEA", "#F5A39B", RED, "#7F1010"], title=up("Where the activity is"))
+            c1.plotly_chart(styled(fig, 420, coloraxis_showscale=False,
+                                   geo=dict(showframe=False, showcoastlines=False, projection_type="natural earth",
+                                            landcolor="#F3F4F6", showland=True)), use_container_width=True)
+            top = cx.nlargest(12, "items").sort_values("items")
+            fig = px.bar(top, x="items", y="country", orientation="h", text="items", title=up("Top markets"),
+                         color_discrete_sequence=[INK])
+            fig.update_traces(textposition="outside", cliponaxis=False)
+            c2.plotly_chart(styled(fig, 420), use_container_width=True)
 
-        c, d = st.columns(2)
-        tmix = df.groupby("type").size().reset_index(name="items")
-        fig = px.pie(tmix, names="type", values="items", hole=0.6, color="type", color_discrete_map=TYPE_COLORS,
-                     title="Content mix")
-        styled(fig)
-        c.plotly_chart(fig, use_container_width=True)
-        if not rfp.empty:
-            rx = explode(rfp, "sectors", "sector").merge(rfp[["id", "capacity_mw", "capacity_mwh"]], on="id")
-            cap = rx.groupby("sector")[["capacity_mw", "capacity_mwh"]].sum().reset_index()
-            cap = cap.melt("sector", var_name="unit", value_name="value")
-            cap["unit"] = cap["unit"].map({"capacity_mw": "MW", "capacity_mwh": "MWh"})
-            fig = px.bar(cap, x="sector", y="value", color="unit", barmode="group", title="Tendered capacity by sector",
-                         color_discrete_sequence=["#F59E0B", INDIGO])
-            styled(fig, xaxis_title=None, yaxis_title=None)
-            d.plotly_chart(fig, use_container_width=True)
+        c3, c4 = st.columns(2)
+        rf = of_type("RFP / Tender")
+        if not rf.empty:
+            pipe = rf[rf["size_mw"] > 0].assign(sector=lambda d: d["sectors"].str[0])
+            if not pipe.empty:
+                fig = px.scatter(pipe, x="published", y="size_mw", size="size_mw", color="sector", size_max=40, log_y=True,
+                                 color_discrete_map=MONO, hover_name="title", title=up("Tender pipeline · size (MW/MWh) vs date"))
+                fig.update_traces(marker=dict(opacity=.85, line=dict(width=1, color="#fff")))
+                c3.plotly_chart(styled(fig, 400), use_container_width=True)
+        mix = df.groupby("type").size().reset_index(name="items")
+        fig = px.pie(mix, names="type", values="items", hole=.65, color="type", color_discrete_map=TYPE_COLORS,
+                     title=up("Content mix"))
+        fig.update_traces(marker=dict(line=dict(color="#fff", width=2)))
+        c4.plotly_chart(styled(fig, 400), use_container_width=True)
 
-        e, f_ = st.columns(2)
-        tm = explode(df, "countries", "country").merge(explode(df, "sectors", "sector")[["id", "sector"]], on="id")
-        tm["region"] = tm["country"].map(lambda c: REGION_OF.get(c, "Global"))
-        tm = tm.groupby(["region", "country", "sector"]).size().reset_index(name="items")
-        fig = px.treemap(tm, path=[px.Constant("World"), "region", "country", "sector"], values="items",
-                         color="sector", color_discrete_map={**SECTOR_COLORS, "(?)": "#E0E7FF"},
-                         title="Activity map · region → country → sector")
-        fig.update_traces(root_color="#F6F9FC", marker=dict(cornerradius=4))
-        e.plotly_chart(styled(fig, 460, margin=dict(l=6, r=6, t=54, b=6)), use_container_width=True)
-        hm = tm.pivot_table(index="sector", columns="region", values="items", aggfunc="sum", fill_value=0)
-        fig = px.imshow(hm, text_auto=True, aspect="auto", title="Heat map · sector × region",
-                        color_continuous_scale=["#F8FAFC", "#C7D2FE", INDIGO, "#1A1F71"])
-        f_.plotly_chart(styled(fig, 460, coloraxis_showscale=False), use_container_width=True)
+        tm = df[["id", "countries", "sectors"]].explode("countries").explode("sectors")
+        tm["region"] = tm["countries"].map(lambda c: REGION_OF.get(c, "Global"))
+        c5, c6 = st.columns(2)
+        tmc = tm.groupby(["region", "countries", "sectors"]).size().reset_index(name="items")
+        fig = px.treemap(tmc, path=[px.Constant("World"), "region", "countries", "sectors"], values="items", color="sectors",
+                         color_discrete_map={**MONO, "(?)": "#E5E7EB"}, title=up("Activity map · region → market → technology"))
+        fig.update_traces(root_color="#F9FAFB")
+        c5.plotly_chart(styled(fig, 460, margin=dict(l=6, r=6, t=56, b=6)), use_container_width=True)
+        hm = tm.pivot_table(index="sectors", columns="region", values="id", aggfunc="count", fill_value=0)
+        fig = px.imshow(hm, text_auto=True, aspect="auto", title=up("Heat map · technology × region"),
+                        color_continuous_scale=["#FFFFFF", "#F8C9C4", RED, "#7F1010"])
+        c6.plotly_chart(styled(fig, 460, coloraxis_showscale=False), use_container_width=True)
 
-        src = df.groupby("publisher").size().reset_index(name="items").sort_values("items").tail(20)
-        fig = px.bar(src, x="items", y="publisher", orientation="h", title="Top publishers in view",
-                     color_discrete_sequence=["#06B6D4"])
-        styled(fig, xaxis_title=None, yaxis_title=None, height=520)
-        st.plotly_chart(fig, use_container_width=True)
+elif page == "Newspaper":
+    EDITIONS = {"Global Edition": None, "India Edition": ["South Asia"], "Americas Edition": ["North America", "Latin America"],
+                "Europe Edition": ["Europe"], "Asia-Pacific Edition": ["East Asia", "Southeast Asia", "Oceania"],
+                "Middle East & Africa Edition": ["Middle East", "Africa", "Central Asia"]}
+    PERIODS = {"Last 24 hours": 1, "Last 48 hours": 2, "Last 7 days": 7}
+    heading(f"The {BRAND} Energy Daily", "A broadsheet of the latest Solar, Storage, Wind and Data Center news, "
+                                         "tenders and regulation — ready to download, print or forward")
+    e1, e2, e3, e4 = st.columns([1.3, 1, 1, 1.2], vertical_alignment="bottom")
+    edition = e1.selectbox("Edition", list(EDITIONS))
+    period = e2.selectbox("Covering", list(PERIODS))
+    per_section = e3.slider("Stories per section", 4, 15, 9)
+    paper_df = df_all[df_all["published"] >= now - pd.Timedelta(days=PERIODS[period])] if not df_all.empty else df_all
+    if EDITIONS[edition] and not paper_df.empty:
+        paper_df = paper_df[paper_df["regions"].apply(lambda v: has_any(v, EDITIONS[edition]) or v == ["Global"])]
 
-with t_src:
-    st.markdown('<div class="section-title">Source health</div>', unsafe_allow_html=True)
-    health = pd.DataFrame(statuses).sort_values(["ok", "source"], ascending=[True, True])
-    health["status"] = health["ok"].map({True: "🟢 Online", False: "🔴 Unreachable"})
+    @st.cache_data(ttl=REFRESH_SEC, show_spinner=False)
+    def make_pdf(ids: tuple, edition: str, per: int, _frame):
+        return build_newspaper(_frame, edition=edition, brand=BRAND, max_per_section=per)
+
+    if paper_df.empty:
+        st.info("No stories for this edition and period yet.")
+    else:
+        with st.spinner("Typesetting today's edition…"):
+            pdf = make_pdf(tuple(paper_df["id"]), edition, per_section, paper_df)
+        e4.download_button("⤓  Download today's edition (PDF)", pdf, type="primary", use_container_width=True,
+                           file_name=f"{BRAND}_Energy_Daily_{edition.split()[0]}_{datetime.now():%Y-%m-%d}.pdf",
+                           mime="application/pdf")
+        # on-screen front page preview
+        lead = pick_top(paper_df.assign(size_mw=paper_df[["capacity_mw", "capacity_mwh"]].max(axis=1)), 1)
+        lr = lead.iloc[0]
+        rest = paper_df[paper_df["id"] != lr["id"]]
+        cols_html = ""
+        for key, label in [("RFP / Tender", "TENDER WATCH"), ("Solar", "SOLAR"), ("BESS", "STORAGE")]:
+            sub = rest[rest["type"] == key] if key == "RFP / Tender" else rest[rest["sectors"].apply(lambda v, k=key: k in v)]
+            items = "".join(f'<h5><a href="{esc(r.link)}" target="_blank" style="color:#111;text-decoration:none">{esc(r.title)}</a></h5>'
+                            f'<p>{esc(trim(r.summary, 170))}</p>' for r in sub.head(3).itertuples())
+            cols_html += f'<div><span class="sh">{label}</span>{items or "<p>No stories.</p>"}</div>'
+        st.markdown(
+            f'<div class="paper"><div class="mt">{BRAND}</div><div class="ms">THE ENERGY DAILY</div>'
+            f'<div class="dl"><span>Vol. 1 · {datetime.now():%A, %d %B %Y}</span><span>{edition}</span>'
+            f'<span>{len(paper_df)} stories</span></div>'
+            f'<div class="lead">{esc(lr["title"])}</div><div class="deck">{esc(trim(lr["summary"], 260))}</div>'
+            f'<div class="cols3">{cols_html}</div></div>', unsafe_allow_html=True)
+        st.caption("Preview of the front page. The PDF is an A3 broadsheet: masthead, numbers strip, lead story, "
+                   "Tender Watch table and sections for Solar, Storage, Wind, Data Centres, Policy and Deals; "
+                   "every headline links to the original article.")
+
+elif page == "Sources":
+    heading("Source health", f"{sum(s['ok'] for s in statuses)}/{len(statuses)} sources online · last fetch "
+                             f"{datetime.fromtimestamp(loaded_at, tz=timezone.utc):%d %b %Y %H:%M} UTC · "
+                             f"archive holds {len(df_all):,} de-duplicated items")
+    health = pd.DataFrame(statuses).sort_values(["ok", "source"])
+    health["status"] = health["ok"].map({True: "● Online", False: "● Unreachable"})
     st.dataframe(health[["status", "source", "kind", "items", "via", "seconds", "error"]], hide_index=True,
-                 use_container_width=True,
+                 use_container_width=True, height=560,
                  column_config={"via": "Fetched via", "seconds": st.column_config.NumberColumn("Latency (s)")})
-    st.caption(f"Archive holds {len(df_all):,} de-duplicated items. "
-               f"Last fetch {datetime.fromtimestamp(loaded_at, tz=timezone.utc):%d %b %Y %H:%M} UTC.")
     st.markdown("**Portals without an open feed** (covered through public announcements):")
     for k_, v_ in UNSUPPORTED_DIRECT.items():
         st.markdown(f"- **{k_}** — {v_}")
