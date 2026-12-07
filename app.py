@@ -572,6 +572,636 @@ def save_archive(df: pd.DataFrame) -> None:
     _serialise(df.drop(columns=["deadline"], errors="ignore")).to_csv(ARCHIVE, index=False, compression="gzip")
 
 # ======================================================================
+# core/intel.py
+# ======================================================================
+# Stakeholder intelligence: what a news item or regulation means for each kind of firm, and what to do about it.
+#
+# The knowledge base is a set of curated playbooks written from standard industry practice. Each playbook:
+#   * is triggered by keywords in a headline/summary,
+#   * states what the rule or market signal is,
+#   * gives, per stakeholder, the impact, a severity (High / Medium / Low) and concrete actions,
+#   * gives the design-stage impact (10% / 30% / 60% / 90% / IFC) for engineering firms.
+#
+# Statements of law are summaries for orientation, not legal advice: always confirm against the current order, docket,
+# standard or notification text. Last reviewed: December 2026.
+import re
+
+ROLES = {
+    "engineering": ("Engineering firm", "Owner's engineer and design (10/30/60/90/IFC), studies, interconnection support"),
+    "developer": ("Developer / IPP", "Origination, permitting, interconnection, offtake and financing"),
+    "epc": ("EPC contractor", "Procurement, construction, commissioning, schedule and cost risk"),
+    "utility": ("Utility / TSO", "Transmission planning, interconnection studies, procurement, reliability"),
+    "investor": ("Investor / Lender", "Tax equity, project finance, M&A, due diligence"),
+    "oem": ("OEM / Supplier", "Modules, inverters, PCS, batteries, turbines, transformers, switchgear"),
+    "largeload": ("Data center / Large load", "Hyperscale and industrial loads: power supply, interconnection, co-location"),
+    "owner": ("Asset owner / O&M", "Operating fleet compliance, performance, maintenance and repowering"),
+}
+STAGES = ["10% Concept", "30% Preliminary", "60% Detailed", "90% Pre-final", "IFC"]
+SEV_ORDER = {"High": 3, "Medium": 2, "Low": 1}
+
+
+def R(sev, impact, *actions):
+    return {"severity": sev, "impact": impact, "actions": list(actions)}
+
+
+PLAYBOOKS = [
+    # ======================================================================== US / NERC / FERC
+    {
+        "id": "nerc_ibr", "name": "NERC inverter-based resource (IBR) standards & registration",
+        "bodies": "NERC · FERC (Order 901)", "jurisdiction": "US", "sectors": ["Solar", "BESS", "Wind"],
+        "pattern": r"\bnerc\b|inverter[- ]based|\bibrs?\b|ride[- ]through|prc-0(2[4-9]|30)|order (no\.? ?)?901|mod-02[6-7]|category 2 (go|gop|generator)",
+        "what": "NERC is extending reliability standards to inverter-based resources. Owners/operators of non-BES IBRs "
+                ">=20 MVA connected at >=60 kV must register as Category 2 GO/GOP (effective 15 May 2026), and new IBR "
+                "standards (ride-through, disturbance monitoring, model validation, performance analysis) follow FERC Order 901.",
+        "roles": {
+            "engineering": R("High", "Every utility-scale solar, wind and BESS design now carries NERC compliance scope: ride-through "
+                             "capability, validated dynamic models, disturbance monitoring and protection settings that do not trip on "
+                             "grid events.",
+                             "Add an IBR compliance matrix (PRC-024/029/030, MOD-026/027, PRC-028 DME) to the Basis of Design",
+                             "Specify ride-through and frequency/voltage response in inverter/PCS and PPC specifications",
+                             "Budget EMT (PSCAD) and RMS (PSS/E, PSLF) model development and validation hours in proposals",
+                             "Coordinate inverter protection settings with the plant controller and collector-system relaying"),
+            "developer": R("High", "Projects >=20 MVA at >=60 kV inherit GO/GOP registration, compliance programs and penalty exposure; "
+                           "non-compliant equipment can delay COD or trigger mitigation.",
+                           "Confirm registration status and owner/operator of record for every project before COD",
+                           "Require OEM attestations of ride-through capability and model accuracy in supply contracts",
+                           "Fund a compliance program (procedures, evidence, training) or contract it to a qualified O&M/compliance provider"),
+            "epc": R("Medium", "Commissioning must now produce the evidence NERC compliance relies on: settings records, model validation "
+                     "tests, DME installation and as-left documentation.",
+                     "Add model-validation and ride-through verification tests to the commissioning plan",
+                     "Install and time-synchronize disturbance monitoring equipment per the design",
+                     "Hand over as-left settings files and test reports in a compliance-ready format"),
+            "utility": R("Medium", "Transmission planners and TOs receive more IBR data and must review models and performance against new criteria.",
+                         "Update interconnection requirements and model acceptance criteria for IBRs",
+                         "Plan for event analysis and data requests to newly registered Category 2 entities"),
+            "investor": R("Medium", "Compliance cost and penalty exposure become diligence items for IBR portfolios.",
+                          "Add NERC registration and IBR standard readiness to technical due diligence scopes",
+                          "Seek reps and covenants on compliance programs in acquisition and financing documents"),
+            "oem": R("High", "Inverter, PCS and turbine converter performance (ride-through, model fidelity) is now a compliance obligation for buyers.",
+                     "Publish validated EMT/RMS models and ride-through capability statements per product/firmware",
+                     "Track firmware versions; settings changes can invalidate validated models"),
+            "largeload": R("Low", "Indirect: stricter IBR performance improves grid stability around large-load sites; on-site IBRs over the threshold may need registration.",
+                           "Check whether on-site solar/BESS behind your interconnection meets Category 2 thresholds"),
+            "owner": R("High", "Operating fleets >=20 MVA at >=60 kV are now registered entities with ongoing compliance obligations and audit exposure.",
+                       "Build the evidence library: settings, models, event reports, training records",
+                       "Review firmware and settings changes through a change-management process tied to model validation",
+                       "Perform gap assessments against each standard's compliance date"),
+        },
+        "stages": {
+            "10% Concept": ["Confirm whether the plant crosses 20 MVA / 60 kV; flag NERC registration and IBR standards in the risk register"],
+            "30% Preliminary": ["IBR compliance matrix in the Basis of Design", "Ride-through and reactive capability in inverter/PCS specification",
+                                "Single-line shows DME and PPC architecture"],
+            "60% Detailed": ["Protection & settings coordination study", "EMT/RMS model development; preliminary plant response studies",
+                             "DME locations, time sync and data retention design"],
+            "90% Pre-final": ["Model validation test plan", "Final relay/inverter settings packages", "Compliance evidence checklist"],
+            "IFC": ["Commissioning test procedures for ride-through/model validation", "As-built models and settings issued with drawings"],
+        },
+    },
+    {
+        "id": "ieee2800", "name": "IEEE 2800 / IEEE 1547 & interconnection technical requirements",
+        "bodies": "IEEE · ISOs/RTOs · TOs", "jurisdiction": "US", "sectors": ["Solar", "BESS", "Wind"],
+        "pattern": r"ieee ?2800|ieee ?1547|grid[- ]forming|technical requirements|interconnection requirements|\bppc\b|power plant controller",
+        "what": "IEEE 2800-2022 sets performance requirements for transmission-connected IBRs (reactive power, ride-through, "
+                "frequency response, power quality); TOs and ISOs are adopting it, and grid-forming requirements are emerging for BESS.",
+        "roles": {
+            "engineering": R("High", "Reactive capability, voltage control and ride-through requirements drive inverter count, MV/HV "
+                             "equipment sizing and controller design.",
+                             "Check the TO's adoption status and any deviations from IEEE 2800 before sizing reactive support",
+                             "Size inverter MVA, capacitor banks/STATCOM and main power transformer against the required P-Q curve at the POI",
+                             "Specify grid-forming capability for BESS where the ISO/TO requires or rewards it"),
+            "developer": R("Medium", "Capex can rise (more inverter MVA or reactive devices) and equipment choices narrow to compliant products.",
+                           "Confirm the applicable technical requirements in each interconnection agreement",
+                           "Carry contingency for reactive compensation until system impact studies are final"),
+            "epc": R("Medium", "Plant controller tuning and conformity testing become schedule-critical items.",
+                     "Plan PPC tuning and conformity tests with the TO witness schedule"),
+            "utility": R("Medium", "Clear, standard requirements reduce study iterations and post-COD performance issues.",
+                         "Publish adopted requirements and deviations; align study assumptions"),
+            "investor": R("Low", "Mostly a capex and schedule consideration captured in the EPC price.",
+                          "Verify the EPC price includes compliant reactive and control equipment"),
+            "oem": R("High", "Products must demonstrate conformance; grid-forming is becoming a differentiator for BESS PCS.",
+                     "Provide conformity assessment evidence and grid-forming test data"),
+            "largeload": R("Low", "Indirect relevance unless on-site generation exports to the grid.",
+                           "Confirm whether on-site generation must meet IEEE 2800 at your POI"),
+            "owner": R("Medium", "Retrofits may be requested where plants underperform during grid events.",
+                       "Review event performance; plan firmware/controller updates with the OEM"),
+        },
+        "stages": {
+            "10% Concept": ["Identify applicable TO/ISO requirements and IEEE 2800 adoption"],
+            "30% Preliminary": ["P-Q capability at POI; reactive compensation concept", "Inverter/PCS loading ratio and MPT sizing"],
+            "60% Detailed": ["Load-flow and short-circuit studies; harmonic study", "PPC control philosophy and setpoints"],
+            "90% Pre-final": ["Conformity test plan; final controller parameters"],
+            "IFC": ["Commissioning and witness test procedures for reactive/voltage control"],
+        },
+    },
+    {
+        "id": "ferc_interconnection", "name": "Generator interconnection reform (FERC Order 2023 & ISO queues)",
+        "bodies": "FERC · ISOs/RTOs", "jurisdiction": "US", "sectors": ["Solar", "BESS", "Wind", "Data Center"],
+        "pattern": r"order (no\.? ?)?2023|interconnection (queue|reform|procedures|process|cluster)|cluster (study|studies|cycle)|queue (reform|backlog)|surplus interconnection|readiness deposit",
+        "what": "FERC Order 2023 replaced serial 'first-come' studies with cluster studies, readiness deposits, site-control "
+                "requirements and withdrawal penalties. ISO-specific queue reforms and fast-track processes continue to evolve.",
+        "roles": {
+            "engineering": R("High", "Interconnection applications need firmer designs earlier: site control, single-line, equipment data and "
+                             "dynamic models are due at cluster entry, and changes after entry can be treated as material modifications.",
+                             "Freeze POI, MW/MVA and key equipment data before cluster windows open",
+                             "Prepare model packages (PSS/E, PSCAD as required) and data sheets to ISO formats",
+                             "Screen design changes for material-modification risk before re-design"),
+            "developer": R("High", "Deposits, readiness milestones and withdrawal penalties raise the cost of speculative positions; queue strategy is a core capability.",
+                           "Rank queue positions; withdraw weak ones before penalty milestones",
+                           "Use surplus interconnection or co-location to add BESS at existing POIs",
+                           "Secure site control early to meet entry requirements"),
+            "epc": R("Medium", "Clearer study timelines improve start-date certainty; network upgrade scope can shift late.",
+                     "Track network upgrade scope and in-service dates as schedule risks"),
+            "utility": R("High", "TOs/ISOs must run cluster studies on fixed timelines with penalties for delay.",
+                         "Resource study teams to meet cluster deadlines; automate data intake"),
+            "investor": R("Medium", "Queue position quality and deposit exposure become valuation inputs.",
+                          "Diligence queue milestones, deposits at risk and network upgrade allocations"),
+            "oem": R("Low", "Equipment data and models must be available earlier in the project cycle.",
+                     "Provide standardized model packages and data sheets for interconnection applications"),
+            "largeload": R("Medium", "Generator queue congestion affects how fast new supply reaches your region; co-located supply needs its own queue strategy.",
+                           "Evaluate co-located generation and storage options with the utility early"),
+            "owner": R("Medium", "Existing interconnection rights become more valuable (surplus interconnection, repowering).",
+                       "Assess spare POI capacity for storage additions or repowering"),
+        },
+        "stages": {
+            "10% Concept": ["POI selection; preliminary MW/MVA; site-control boundary", "Queue entry requirements checklist"],
+            "30% Preliminary": ["Interconnection single-line and equipment data for application", "Preliminary dynamic models"],
+            "60% Detailed": ["Respond to system impact study results; network upgrade interface design"],
+            "90% Pre-final": ["Confirm no material modification vs. study assumptions"],
+            "IFC": ["Final as-designed data to TO; interconnection facilities drawings"],
+        },
+    },
+    {
+        "id": "ferc_transmission", "name": "Transmission planning & cost allocation (FERC Order 1920 and successors)",
+        "bodies": "FERC · RTOs", "jurisdiction": "US", "sectors": ["Solar", "Wind", "BESS", "Data Center"],
+        "pattern": r"order (no\.? ?)?1920|transmission planning|long[- ]term (regional )?transmission|cost allocation|\bhvdc\b|transmission (line|project|expansion)",
+        "what": "Long-term regional transmission planning (20-year horizons, scenario-based) and cost-allocation rules determine where "
+                "new capacity can connect and who pays for network upgrades.",
+        "roles": {
+            "engineering": R("Medium", "Planned lines change optimal POIs and upgrade assumptions in early siting studies.",
+                             "Overlay planned transmission on siting screens", "Update hosting-capacity assumptions in feasibility studies"),
+            "developer": R("Medium", "New regional lines open zones for future projects; cost-allocation outcomes change upgrade exposure.",
+                           "Position land in zones served by approved projects", "Comment in RTO stakeholder processes"),
+            "epc": R("Low", "Pipeline signal for HV substation and line work.", "Track awarded transmission projects for bidding"),
+            "utility": R("High", "Core obligation: compliance filings, scenario planning, stakeholder processes.",
+                         "Run scenario-based planning and document benefits per FERC requirements"),
+            "investor": R("Medium", "Transmission build-out underpins long-term merchant and PPA values in constrained zones.",
+                          "Factor approved lines into congestion and basis-risk assumptions"),
+            "oem": R("Medium", "Demand for transformers, HVDC converters and switchgear.", "Plan capacity for multi-year HV equipment demand"),
+            "largeload": R("High", "Transmission timelines set when large new loads can be served.",
+                           "Map campus sites against planned transmission in-service dates"),
+            "owner": R("Low", "Congestion relief may improve realized prices.", "Monitor basis changes as lines energize"),
+        },
+        "stages": {
+            "10% Concept": ["Siting screen includes planned transmission and upgrade cost exposure"],
+            "30% Preliminary": ["POI alternatives analysis"], "60% Detailed": [], "90% Pre-final": [], "IFC": [],
+        },
+    },
+    {
+        "id": "large_load", "name": "Large-load interconnection, co-location & data center tariffs",
+        "bodies": "FERC · PJM/ERCOT/other ISOs · State PUCs", "jurisdiction": "US", "sectors": ["Data Center", "BESS", "Solar"],
+        "pattern": r"large[- ]loads?|co-?locat|behind[- ]the[- ]meter|\bsb ?6\b|load interconnection|data cent(er|re)s?.{0,40}(tariff|interconnect|grid|power|demand|curtail)|hyperscal.{0,40}(power|grid)",
+        "what": "Regulators are setting rules for very large loads (data centers, AI campuses): interconnection studies, financial "
+                "commitments, curtailment/flexibility obligations, and terms for co-locating loads with generation.",
+        "roles": {
+            "engineering": R("High", "Large-load projects need utility-grade studies and designs: load ride-through, power quality, "
+                             "on-site generation/BESS integration and flexibility controls.",
+                             "Model load behaviour (ride-through, ramp, harmonics) for utility studies",
+                             "Design on-site BESS/generation for curtailment and backup obligations",
+                             "Plan substation and redundancy (N-1, 2N) architecture against tariff requirements"),
+            "developer": R("High", "Co-location and behind-the-meter supply deals create new offtake routes for generation and storage.",
+                           "Package generation + BESS offers for data center campuses", "Assess co-location rules in each ISO before structuring"),
+            "epc": R("Medium", "Fast-track substations and on-site power plants with compressed schedules.",
+                     "Secure long-lead transformers and switchgear early for data center work"),
+            "utility": R("High", "Load forecasts and transmission plans are being rewritten around large-load requests.",
+                         "Set large-load tariff terms (deposits, minimum bills, flexibility)", "Study cumulative load impacts"),
+            "investor": R("High", "Data-center-backed PPAs and co-location deals shape valuations for generation and storage.",
+                          "Diligence regulatory risk on co-location and BTM structures"),
+            "oem": R("Medium", "Demand for transformers, switchgear, UPS/BESS and gas/hybrid power solutions.",
+                     "Prioritize allocation for large-load customers with firm commitments"),
+            "largeload": R("High", "Directly sets your timeline, cost and operating obligations (curtailment, backup, financial security).",
+                           "Engage the utility early; secure capacity reservations", "Evaluate on-site generation, BESS and flexible operation",
+                           "Model tariff exposure (minimum demand charges, collateral)"),
+            "owner": R("Medium", "Existing plants near load hubs may gain co-location value.", "Screen fleet for co-location opportunities"),
+        },
+        "stages": {
+            "10% Concept": ["Load profile, redundancy target and utility service options", "On-site generation/BESS concept"],
+            "30% Preliminary": ["Substation SLD and utility interface; load-flow for service options"],
+            "60% Detailed": ["Power quality, ride-through and protection studies; BESS controls for curtailment"],
+            "90% Pre-final": ["Utility-reviewed interconnection facilities design"],
+            "IFC": ["Construction drawings for substation, MV distribution and on-site energy systems"],
+        },
+    },
+    {
+        "id": "cold_weather", "name": "Extreme weather & cold-weather reliability (NERC EOP-012 and others)",
+        "bodies": "NERC · FERC · ISOs", "jurisdiction": "US", "sectors": ["Wind", "Solar", "BESS"],
+        "pattern": r"eop-012|cold[- ]weather|winteri[sz]|extreme weather|heat wave|wildfire|hurricane|resilien",
+        "what": "Cold-weather standards require generators to identify freeze-protection measures, document design temperatures and "
+                "implement corrective actions; extreme heat and wildfire risk drive similar design changes.",
+        "roles": {
+            "engineering": R("Medium", "Design temperatures, heat tracing, enclosure HVAC and BESS thermal management must be documented.",
+                             "Record minimum design temperature and freeze-protection measures in design basis",
+                             "Check BESS HVAC and auxiliary power sizing for extreme temperatures"),
+            "developer": R("Medium", "Capex for winterization; availability guarantees tied to weather.", "Include cold-weather packages in equipment specs"),
+            "epc": R("Low", "Install freeze protection and document it.", "Verify freeze-protection installation at commissioning"),
+            "utility": R("Medium", "Resource adequacy during extremes.", "Update accreditation for weather-related outages"),
+            "investor": R("Low", "Availability and penalty risk.", "Check weather-related outage history in diligence"),
+            "oem": R("Medium", "Cold-climate packages become standard requirements.", "Offer certified cold-weather kits"),
+            "largeload": R("Medium", "Grid stress events may trigger curtailment.", "Plan on-site backup for extreme events"),
+            "owner": R("High", "Operating plants must maintain cold-weather plans, training and corrective actions.",
+                       "Annual cold-weather preparedness review and training", "Track corrective action plans after freeze events"),
+        },
+        "stages": {
+            "10% Concept": ["Site climate data; design temperature basis"],
+            "30% Preliminary": ["Equipment ratings vs. ambient extremes"], "60% Detailed": ["Heat tracing, HVAC and auxiliary load design"],
+            "90% Pre-final": ["Freeze-protection documentation package"], "IFC": ["Installation details for freeze protection"],
+        },
+    },
+    {
+        "id": "cyber", "name": "Grid cybersecurity (NERC CIP) & supply-chain security",
+        "bodies": "NERC · DOE · CISA", "jurisdiction": "US", "sectors": ["Solar", "BESS", "Wind", "Data Center"],
+        "pattern": r"\bcip-?\d*\b|cyber|supply[- ]chain (security|risk)|remote access|scada security|ransomware",
+        "what": "CIP standards and supply-chain security rules govern how plant control networks, remote access and "
+                "equipment from foreign vendors are managed, with growing focus on inverters and BESS controllers.",
+        "roles": {
+            "engineering": R("Medium", "Control-system architecture must segment networks and control remote access.",
+                             "Include an OT network architecture with segmentation and secure remote access", "Specify vendor security requirements"),
+            "developer": R("Medium", "Vendor selection may be constrained by security policies.", "Screen vendors for security posture and origin restrictions"),
+            "epc": R("Low", "Secure configuration at commissioning.", "Change default credentials; document network configuration"),
+            "utility": R("High", "Direct CIP obligations.", "Assess IBR control-center connectivity under CIP"),
+            "investor": R("Medium", "Cyber incidents are an operational and reputational risk.", "Add OT security to diligence"),
+            "oem": R("High", "Products face security requirements and possible origin restrictions.", "Provide SBOMs and security certifications"),
+            "largeload": R("Medium", "Critical-facility security expectations.", "Align site OT security with utility interface requirements"),
+            "owner": R("High", "Ongoing patching, access control and monitoring.", "Run OT vulnerability management and access reviews"),
+        },
+        "stages": {
+            "10% Concept": [], "30% Preliminary": ["SCADA/OT architecture concept"], "60% Detailed": ["Network segmentation and remote-access design"],
+            "90% Pre-final": ["Security configuration requirements"], "IFC": ["Network drawings and firewall rule documentation"],
+        },
+    },
+    # ======================================================================== Safety & codes
+    {
+        "id": "bess_safety", "name": "BESS fire & life safety (NFPA 855, UL 9540/9540A, local fire codes)",
+        "bodies": "NFPA · UL · AHJs / fire marshals", "jurisdiction": "Global", "sectors": ["BESS", "Data Center"],
+        "pattern": r"nfpa ?855|ul ?9540|9540a|fire code|battery fire|bess fire|thermal runaway|fire safety|hazard mitigation|explosion|emergency response plan",
+        "what": "Battery projects must meet NFPA 855 / IFC requirements, UL 9540 listing and UL 9540A test data; AHJs increasingly "
+                "require hazard mitigation analysis, explosion control, spacing and emergency response plans, especially after high-profile fires.",
+        "roles": {
+            "engineering": R("High", "Layout, spacing, explosion control, fire detection/suppression and access drive site footprint and permitting.",
+                             "Base layout on UL 9540A data for the selected product; confirm separation distances",
+                             "Prepare hazard mitigation analysis (HMA) and explosion-control design (NFPA 68/69)",
+                             "Engage the AHJ / fire marshal at 30% with a fire-safety design narrative",
+                             "Design emergency response access, signage and water supply as required"),
+            "developer": R("High", "Permitting risk and community opposition rise after incidents; product choice affects approvals.",
+                           "Choose products with complete UL 9540A data and strong field record",
+                           "Prepare community and first-responder engagement plans"),
+            "epc": R("High", "Installation, commissioning and first-responder training obligations.",
+                     "Verify installation per listing; commission detection/suppression with the AHJ",
+                     "Deliver first-responder training and site emergency documentation"),
+            "utility": R("Medium", "Utility-owned BESS fleets carry the same obligations.", "Standardize BESS safety specifications"),
+            "investor": R("High", "Fire events cause total-loss and reputational risk; insurance terms depend on safety design.",
+                          "Diligence UL 9540A results, HMA and insurer requirements"),
+            "oem": R("High", "Test data and listings are gating items for every sale.", "Keep UL 9540/9540A current for each configuration"),
+            "largeload": R("High", "Indoor and on-site BESS/UPS at data centers face strict code limits.", "Coordinate BESS/UPS design with local fire codes early"),
+            "owner": R("High", "Ongoing inspection, testing, maintenance and emergency planning.", "Review ERP annually; drill with local responders"),
+        },
+        "stages": {
+            "10% Concept": ["Product short-list with UL 9540A data; spacing and setback screen; AHJ identification"],
+            "30% Preliminary": ["Fire-safety design narrative; HMA scope; preliminary layout with separation distances"],
+            "60% Detailed": ["Explosion control, detection/suppression and egress design; HMA draft"],
+            "90% Pre-final": ["AHJ comments resolved; ERP draft"], "IFC": ["Fire-protection drawings; signage and access details"],
+        },
+    },
+    # ======================================================================== Trade & tax
+    {
+        "id": "trade", "name": "Tariffs, AD/CVD, FEOC & import restrictions",
+        "bodies": "USTR · Commerce · CBP · Treasury", "jurisdiction": "US", "sectors": ["Solar", "BESS", "Wind", "Data Center"],
+        "pattern": r"antidumping|anti-dumping|countervailing|ad/cvd|section (201|232|301)|uflpa|\bfeoc\b|foreign entit|prohibited foreign|import (dut|tariff|ban)|tariffs? on|customs|reciprocal tariff",
+        "what": "Duties (AD/CVD, Sections 201/232/301, reciprocal tariffs), forced-labour detentions (UFLPA) and foreign-entity-of-concern "
+                "(FEOC) rules affect the price, availability and tax-credit eligibility of modules, cells, batteries, inverters and steel.",
+        "roles": {
+            "engineering": R("Medium", "Equipment substitutions late in design are common when supply changes; design must stay vendor-flexible.",
+                             "Keep 30-60% designs vendor-agnostic where possible (module dimensions, string sizing ranges)",
+                             "Re-run string sizing, structural and electrical checks when the module or BESS vendor changes"),
+            "developer": R("High", "Capex, schedule and tax-credit eligibility all move with trade rules.",
+                           "Map supply chain origin for every major component", "Lock pricing with tariff-change clauses",
+                           "Confirm FEOC/material-assistance compliance with tax counsel"),
+            "epc": R("High", "Procurement risk: detentions, price changes and long lead times.", "Hold supplier traceability documentation; add tariff pass-through terms"),
+            "utility": R("Low", "Affects procurement costs for utility-owned projects.", "Update cost assumptions in IRPs and RFP evaluations"),
+            "investor": R("High", "Tax-credit eligibility and capex risk.", "Require supply-chain and FEOC diligence; review indemnities"),
+            "oem": R("High", "Market access and competitiveness change directly.", "Document origin and traceability; consider US manufacturing"),
+            "largeload": R("Low", "Higher cost of on-site energy systems.", "Budget for tariff exposure in BTM systems"),
+            "owner": R("Low", "Replacement parts may cost more.", "Stock critical spares before tariff changes"),
+        },
+        "stages": {
+            "10% Concept": ["Supply-chain origin screen for major equipment"], "30% Preliminary": ["Vendor-agnostic design envelope"],
+            "60% Detailed": ["Re-validation if equipment changes"], "90% Pre-final": ["Final vendor data incorporated"], "IFC": [],
+        },
+    },
+    {
+        "id": "tax_credits", "name": "US clean-energy tax credits (45Y/48E, begin-construction & FEOC rules)",
+        "bodies": "Congress · Treasury/IRS", "jurisdiction": "US", "sectors": ["Solar", "Wind", "BESS"],
+        "pattern": r"tax credit|\bitc\b|\bptc\b|45y|48e|45x|domestic content|safe[- ]harbou?r|begin(ning)? (of )?construction|inflation reduction act|\bira\b|one big beautiful|\bobbba?\b|placed in service",
+        "what": "Under the One Big Beautiful Bill Act (July 2025), wind and solar must have begun construction by 4 July 2026 or be "
+                "placed in service by 31 Dec 2027 to claim 45Y/48E; storage is not subject to that placed-in-service deadline; "
+                "FEOC / material-assistance restrictions apply from 2026.",
+        "roles": {
+            "engineering": R("High", "Schedules are now tax-driven: designs must support placed-in-service dates and begin-construction evidence.",
+                             "Prioritize IFC packages for projects relying on placed-in-service deadlines",
+                             "Support begin-construction documentation (physical work, continuous program of construction)",
+                             "Track domestic-content and FEOC data in equipment specifications"),
+            "developer": R("High", "Project economics hinge on eligibility; missed deadlines can remove the credit entirely.",
+                           "Confirm safe-harbor position and continuous-construction evidence for each project",
+                           "Re-sequence the portfolio: storage and safe-harbored projects first"),
+            "epc": R("High", "Schedule guarantees tied to placed-in-service dates carry large damages exposure.",
+                     "Align LDs and schedule float with tax deadlines", "Document continuous construction progress"),
+            "utility": R("Medium", "Procurement costs and resource-mix assumptions change.", "Update RFP pricing expectations"),
+            "investor": R("High", "Tax equity and transferability values depend on eligibility.", "Diligence begin-construction and FEOC compliance"),
+            "oem": R("High", "Demand timing and domestic-content premiums.", "Offer FEOC-compliant and domestic-content product lines"),
+            "largeload": R("Medium", "Cost of clean supply for data centers may rise for wind/solar.", "Lock PPAs with projects that have secured eligibility"),
+            "owner": R("Low", "Mostly affects new build; recapture rules matter for transfers.", "Review recapture risk before asset sales"),
+        },
+        "stages": {
+            "10% Concept": ["Identify tax-credit pathway and deadline for the project"],
+            "30% Preliminary": ["Schedule plan to placed-in-service; long-lead items"],
+            "60% Detailed": ["Domestic-content / FEOC data in specifications"],
+            "90% Pre-final": ["Accelerated IFC packages for critical path"], "IFC": ["Issue packages that enable physical work start"],
+        },
+    },
+    # ======================================================================== State & procurement
+    {
+        "id": "state_procurement", "name": "State procurement, IRPs, RPS & storage targets",
+        "bodies": "State PUCs/PSCs · Legislatures", "jurisdiction": "US", "sectors": ["Solar", "BESS", "Wind", "Data Center"],
+        "pattern": r"\bpucs?\b|\bpscs?\b|public (utilities|service) commission|integrated resource plan|\birps?\b|renewable portfolio|\brps\b|clean energy standard|storage (target|mandate)|procurement order",
+        "what": "State commissions approve utility resource plans and order procurements; new targets for storage and clean energy "
+                "create RFP pipelines and set evaluation criteria.",
+        "roles": {
+            "engineering": R("Medium", "RFP responses need feasibility-level designs and energy yield/BESS sizing quickly.",
+                             "Prepare 10% concept templates for likely RFPs", "Pre-screen sites against RFP technical criteria"),
+            "developer": R("High", "Defines the near-term offtake pipeline.", "Map sites to upcoming RFPs; prepare bids early"),
+            "epc": R("Medium", "Pipeline visibility.", "Pre-qualify with utilities issuing RFPs"),
+            "utility": R("High", "Direct obligation to procure and report.", "Plan RFP calendar and evaluation methodology"),
+            "investor": R("Medium", "Contracted revenue pipeline.", "Track awarded volumes and pricing"),
+            "oem": R("Medium", "Demand forecast.", "Align capacity with state procurement timelines"),
+            "largeload": R("Medium", "Large-load growth is reshaping IRPs.", "Participate in IRP proceedings to secure supply"),
+            "owner": R("Low", "Repowering and storage-addition opportunities.", "Bid existing sites into storage RFPs"),
+        },
+        "stages": {"10% Concept": ["RFP-ready concept design and yield/sizing"], "30% Preliminary": [], "60% Detailed": [],
+                   "90% Pre-final": [], "IFC": []},
+    },
+    {
+        "id": "permitting", "name": "Permitting, siting & environmental review",
+        "bodies": "Federal / state / local agencies", "jurisdiction": "Global", "sectors": ["Solar", "BESS", "Wind", "Data Center"],
+        "pattern": r"\bnepa\b|permit(ting|s)?\b|siting|zoning|setback|environmental (review|impact|clearance)|eagle|wetland|\bblm\b|moratorium|land use",
+        "what": "Siting rules, setbacks, moratoria and environmental reviews determine what can be built where and how long approvals take.",
+        "roles": {
+            "engineering": R("Medium", "Setbacks and environmental constraints change layouts and capacity.",
+                             "Update constraint maps and re-run layouts", "Prepare permit-level drawings and studies (drainage, glare, noise)"),
+            "developer": R("High", "Directly affects pipeline viability and timeline.", "Re-screen sites against new rules; engage communities early"),
+            "epc": R("Low", "Construction conditions and environmental compliance.", "Include permit conditions in construction plans"),
+            "utility": R("Low", "Affects timing of contracted projects.", "Monitor contracted project permitting risk"),
+            "investor": R("Medium", "Permitting risk drives development-stage valuations.", "Diligence permit status and appeal risk"),
+            "oem": R("Low", "Indirect.", "-"),
+            "largeload": R("High", "Data center zoning, water and noise rules are tightening in many regions.", "Screen sites for zoning and water constraints"),
+            "owner": R("Low", "Permit compliance during operations.", "Track permit conditions and renewals"),
+        },
+        "stages": {"10% Concept": ["Constraint mapping; buildable-area analysis"], "30% Preliminary": ["Permit-level layout and studies"],
+                   "60% Detailed": ["Permit conditions incorporated"], "90% Pre-final": [], "IFC": ["Environmental controls on drawings"]},
+    },
+    {
+        "id": "market_rules", "name": "Wholesale market rules, capacity accreditation & ancillary services",
+        "bodies": "FERC · ISOs/RTOs", "jurisdiction": "Global", "sectors": ["BESS", "Solar", "Wind"],
+        "pattern": r"capacity (market|auction|accreditation)|ancillary|\belcc\b|accreditation|market (rule|design|reform)|frequency (response|regulation)|energy-only|scarcity pricing|resource adequacy",
+        "what": "Changes in capacity accreditation (ELCC), ancillary-service products and market design directly change revenue for storage and renewables.",
+        "roles": {
+            "engineering": R("Medium", "BESS duration and controls should match the products that are actually paid for.",
+                             "Re-run BESS sizing/duration trade-offs against new accreditation", "Ensure controls support required ancillary services"),
+            "developer": R("High", "Revenue stack and project sizing change.", "Re-model revenues; adjust duration and augmentation plans"),
+            "epc": R("Low", "Indirect.", "-"),
+            "utility": R("High", "Resource adequacy planning depends on accreditation.", "Update planning reserve and accreditation methods"),
+            "investor": R("High", "Merchant revenue assumptions shift.", "Stress-test revenue models"),
+            "oem": R("Medium", "Demand shifts toward longer-duration or faster-response products.", "Align product roadmap"),
+            "largeload": R("Medium", "Flexible loads may earn demand-response value.", "Assess demand-response participation"),
+            "owner": R("High", "Operating strategy and bidding change.", "Update dispatch and bidding strategy"),
+        },
+        "stages": {"10% Concept": ["BESS duration vs. market products"], "30% Preliminary": ["Augmentation strategy"],
+                   "60% Detailed": ["Controls for ancillary services"], "90% Pre-final": [], "IFC": []},
+    },
+    {
+        "id": "supply_prices", "name": "Equipment prices & supply chain (modules, cells, batteries, transformers)",
+        "bodies": "Market", "jurisdiction": "Global", "sectors": ["Solar", "BESS", "Wind", "Data Center"],
+        "pattern": r"prices? (fall|drop|decline|rise|surge|hit|record)|polysilicon|cell prices|module prices|lithium (price|carbonate)|oversupply|supply glut|lead times?|transformer shortage",
+        "what": "Price and lead-time moves for modules, cells, batteries and HV equipment change project economics and schedules.",
+        "roles": {
+            "engineering": R("Low", "Equipment choices and DC/AC ratios may be re-optimized.", "Re-optimize DC/AC ratio or BESS configuration on major price moves"),
+            "developer": R("Medium", "Capex and bid pricing.", "Update bid pricing; time procurement"),
+            "epc": R("Medium", "Pricing risk on fixed-price contracts.", "Index or hedge major equipment pricing"),
+            "utility": R("Low", "Procurement cost expectations.", "Update cost assumptions"),
+            "investor": R("Medium", "Returns sensitivity.", "Refresh capex assumptions"),
+            "oem": R("High", "Margins and competitiveness.", "Adjust pricing and capacity"),
+            "largeload": R("Low", "On-site system costs.", "-"),
+            "owner": R("Low", "Repowering and spares economics.", "Reassess repowering cases"),
+        },
+        "stages": {"10% Concept": ["Update cost basis for feasibility"], "30% Preliminary": ["DC/AC and configuration optimization"],
+                   "60% Detailed": [], "90% Pre-final": [], "IFC": []},
+    },
+    # ======================================================================== India
+    {
+        "id": "india_almm", "name": "India ALMM (List-I modules, List-II cells), DCR & customs duty",
+        "bodies": "MNRE · Ministry of Finance", "jurisdiction": "India", "sectors": ["Solar"],
+        "pattern": r"\balmm\b|list-?(i|ii|iii|1|2|3)\b.{0,20}(cell|module|wafer)|\bdcr\b|domestic content requirement|basic customs duty|\bbcd\b",
+        "what": "ALMM List-II for solar cells applies from 1 June 2026 (List-I modules must use List-II cells for covered projects; "
+                "List-III for wafers proposed from 1 June 2028). Exemptions depend on bid dates and project category.",
+        "roles": {
+            "engineering": R("High", "Module/cell selection narrows to listed manufacturers; module datasheets change string design and layouts.",
+                             "Restrict module options in specs to ALMM List-I models with List-II cells (unless exempt)",
+                             "Re-run string sizing, energy yield and structural design on module change",
+                             "Document ALMM compliance in the design basis and procurement specs"),
+            "developer": R("High", "Supply availability and price of compliant modules drive bid tariffs and timelines.",
+                           "Confirm each project's exemption status (bid date, category)", "Secure compliant supply before bidding"),
+            "epc": R("High", "Procurement must deliver compliant modules with traceable cells.", "Verify cell traceability documents on delivery"),
+            "utility": R("Medium", "DISCOM tender tariffs and timelines reflect domestic supply.", "Align tender timelines with supply capacity"),
+            "investor": R("Medium", "Compliance affects eligibility and tariffs.", "Diligence ALMM compliance and exemption claims"),
+            "oem": R("High", "Domestic cell capacity becomes the bottleneck and the opportunity.", "Expand List-II-eligible cell capacity"),
+            "largeload": R("Low", "Captive/open-access solar costs for data centers.", "Factor ALMM costs into captive power plans"),
+            "owner": R("Low", "Affects replacements and expansions.", "Check ALMM requirements for capacity additions"),
+        },
+        "stages": {"10% Concept": ["ALMM/DCR applicability screen"], "30% Preliminary": ["Module envelope limited to compliant models"],
+                   "60% Detailed": ["String sizing/yield on selected module"], "90% Pre-final": ["Final module datasheet incorporated"],
+                   "IFC": ["Procurement specs with ALMM compliance clauses"]},
+    },
+    {
+        "id": "india_grid", "name": "India grid connectivity, GNA & CEA technical standards",
+        "bodies": "CERC · CEA · Grid-India · CTUIL", "jurisdiction": "India", "sectors": ["Solar", "Wind", "BESS"],
+        "pattern": r"\bcerc\b|\bcea\b|connectivity|general network access|\bgna\b|\bists\b|deviation settlement|\bdsm\b|grid code|forecasting and scheduling|ctuil|grid-?india",
+        "what": "CERC connectivity/GNA regulations, CEA technical standards for connectivity and the grid code govern how RE and BESS "
+                "connect to the ISTS, with requirements for reactive support, ride-through, forecasting and deviation settlement.",
+        "roles": {
+            "engineering": R("High", "Connectivity applications and CEA technical standards drive substation, reactive and protection design.",
+                             "Design to CEA technical standards for connectivity (reactive capability, LVRT/HVRT, power quality)",
+                             "Prepare connectivity application data and compliance studies", "Include forecasting & scheduling interfaces in SCADA design"),
+            "developer": R("High", "Connectivity timelines and charges set COD feasibility.", "Secure connectivity early; track ISTS charge treatment"),
+            "epc": R("Medium", "Pooling substation and transmission interfaces.", "Coordinate CTUIL milestones with construction"),
+            "utility": R("High", "Transmission planning and scheduling obligations.", "Plan ISTS expansion around RE zones"),
+            "investor": R("Medium", "DSM penalties and curtailment affect revenue.", "Diligence forecasting accuracy and connectivity status"),
+            "oem": R("Medium", "Inverters/PCS must meet CEA standards.", "Certify products to CEA requirements"),
+            "largeload": R("Medium", "Green open access and connectivity for data center supply.", "Plan open-access and connectivity routes"),
+            "owner": R("High", "Forecasting, scheduling and DSM exposure in operations.", "Improve forecasting; monitor DSM charges"),
+        },
+        "stages": {"10% Concept": ["Connectivity route and substation availability"], "30% Preliminary": ["Reactive and protection concept per CEA"],
+                   "60% Detailed": ["Compliance studies for connectivity"], "90% Pre-final": ["Final settings and SCADA interfaces"],
+                   "IFC": ["Substation and bay drawings"]},
+    },
+    {
+        "id": "india_tenders", "name": "India tender design: FDRE, RTC, BESS VGF & MNRE schemes",
+        "bodies": "MNRE · SECI · NTPC · NHPC · SJVN · State DISCOMs", "jurisdiction": "India", "sectors": ["Solar", "Wind", "BESS"],
+        "pattern": r"\bfdre\b|firm and dispatchable|round[- ]the[- ]clock|\brtc\b|viability gap|\bvgf\b|peak power|assured peak|mnre (guidelines|scheme)|pm[- ]kusum|pm surya|\brfs\b|request for selection",
+        "what": "Indian auctions increasingly require firm, dispatchable or peak supply (FDRE, RTC, assured peak), pairing solar/wind with BESS; "
+                "VGF schemes support standalone storage.",
+        "roles": {
+            "engineering": R("High", "Hybrid sizing (solar + wind + BESS) to meet availability and peak obligations is the core technical risk in bids.",
+                             "Run hourly hybrid sizing against the tender's availability/peak requirements",
+                             "Size BESS power/energy and augmentation for the contract term", "Design controls for dispatch commitments"),
+            "developer": R("High", "Bid competitiveness depends on optimized hybrid configuration.", "Optimize configuration per tender; price shortfall penalties"),
+            "epc": R("Medium", "Integrated hybrid EPC scope.", "Build hybrid EPC capability and BESS integration"),
+            "utility": R("High", "Procurement design to meet peak demand.", "Set availability and penalty structures"),
+            "investor": R("Medium", "Penalty exposure for shortfall.", "Stress-test availability assumptions"),
+            "oem": R("Medium", "Large BESS demand.", "Prepare for domestic BESS volume"),
+            "largeload": R("Medium", "RTC supply suits data center load profiles.", "Evaluate RTC/FDRE supply for campuses"),
+            "owner": R("Medium", "Dispatch performance obligations.", "Monitor availability vs. contract"),
+        },
+        "stages": {"10% Concept": ["Hybrid sizing vs. tender requirements"], "30% Preliminary": ["BESS sizing and augmentation plan"],
+                   "60% Detailed": ["Hybrid controls and EMS design"], "90% Pre-final": [], "IFC": []},
+    },
+    # ======================================================================== UK / EU
+    {
+        "id": "uk_eu_grid", "name": "UK/EU grid connection reform & network codes",
+        "bodies": "Ofgem · NESO · ENTSO-E · European Commission", "jurisdiction": "UK/EU", "sectors": ["Solar", "Wind", "BESS", "Data Center"],
+        "pattern": r"\bofgem\b|\bneso\b|gate ?2|connection reform|network code|requirements for generators|\brfg\b|net[- ]zero industry act|\bnzia\b|grid connection queue",
+        "what": "Great Britain's connection reform (Gate 2 readiness criteria) and EU network codes / NZIA reshape queue positions, "
+                "technical requirements and non-price criteria in auctions.",
+        "roles": {
+            "engineering": R("Medium", "Readiness evidence and code compliance studies must be produced earlier.",
+                             "Prepare readiness evidence (site, design maturity)", "Check RfG/Grid Code compliance requirements"),
+            "developer": R("High", "Queue positions may be re-ordered; non-ready projects lose places.", "Evidence readiness; rationalize pipeline"),
+            "epc": R("Low", "Timing of starts.", "Track reprioritized connection dates"),
+            "utility": R("High", "TSOs/DNOs implement new processes.", "Process re-ordering and offers"),
+            "investor": R("High", "Valuation of development pipelines.", "Re-value queue positions"),
+            "oem": R("Medium", "Non-price criteria (NZIA) affect supplier selection.", "Prepare sustainability/resilience documentation"),
+            "largeload": R("Medium", "Demand connections also reformed.", "Review demand connection offers"),
+            "owner": R("Low", "Indirect.", "-"),
+        },
+        "stages": {"10% Concept": ["Readiness evidence package"], "30% Preliminary": ["Grid code compliance plan"],
+                   "60% Detailed": ["Compliance studies"], "90% Pre-final": [], "IFC": []},
+    },
+]
+SHORT = {"nerc_ibr": "NERC IBR rules", "ieee2800": "IEEE 2800 / 1547", "ferc_interconnection": "Interconnection reform",
+         "ferc_transmission": "Transmission planning", "large_load": "Large loads / co-location", "cold_weather": "Extreme weather",
+         "cyber": "Cyber / CIP", "bess_safety": "BESS fire safety", "trade": "Tariffs & FEOC", "tax_credits": "Tax credits",
+         "state_procurement": "State procurement", "permitting": "Permitting & siting", "market_rules": "Market rules",
+         "supply_prices": "Equipment prices", "india_almm": "India ALMM / DCR", "india_grid": "India connectivity",
+         "india_tenders": "India FDRE / RTC", "uk_eu_grid": "UK/EU grid reform"}
+for pb in PLAYBOOKS:
+    pb["_rx"] = re.compile(pb["pattern"], re.I)
+    pb["short"] = SHORT.get(pb["id"], pb["name"][:24])
+
+# ----------------------------------------------------------------------------- generic perspectives
+GENERIC = {
+    "RFP / Tender": {
+        "name": "New procurement / tender",
+        "roles": {
+            "engineering": R("Medium", "Opportunity for owner's-engineer, bid-support and design scopes.",
+                             "Contact likely bidders to offer 10%-30% bid designs, yield/BESS sizing and interconnection studies",
+                             "Check technical requirements (availability, duration, grid code) for design implications"),
+            "developer": R("High", "New offtake opportunity.", "Bid/no-bid review: site fit, interconnection, price", "Line up EPC and engineering partners"),
+            "epc": R("Medium", "Future EPC pipeline.", "Pre-qualify and support bidders with pricing"),
+            "utility": R("Low", "Peer procurement signal.", "Benchmark terms and pricing"),
+            "investor": R("Low", "Pipeline indicator.", "Track awards and tariffs"),
+            "oem": R("Medium", "Demand signal for equipment.", "Engage bidders with indicative pricing"),
+            "largeload": R("Low", "Supply additions in the region.", "Monitor for potential PPA counterparties"),
+            "owner": R("Low", "Repowering/expansion opportunity.", "Consider bidding existing sites"),
+        },
+        "stages": {"10% Concept": ["Bid-stage concept, yield/sizing and cost estimate"], "30% Preliminary": ["Bid technical submission support"],
+                   "60% Detailed": [], "90% Pre-final": [], "IFC": []},
+    },
+    "Deals & Finance": {
+        "name": "Deal, PPA or financing",
+        "roles": {
+            "engineering": R("Low", "Signals projects moving toward construction: owner's-engineer, lender's-engineer and design scopes.",
+                             "Offer independent engineer / design services to the counterparties", "Track financial close dates for IFC demand"),
+            "developer": R("Medium", "Pricing and partner benchmarks.", "Benchmark PPA terms and valuation"),
+            "epc": R("Medium", "Projects approaching NTP.", "Contact sponsors for EPC tenders"),
+            "utility": R("Low", "Market activity.", "-"),
+            "investor": R("High", "Comparable transactions and valuation signals.", "Update comps and pipeline"),
+            "oem": R("Medium", "Upcoming orders.", "Engage new owners for supply"),
+            "largeload": R("Medium", "Clean supply contracting trends.", "Benchmark PPA structures"),
+            "owner": R("Low", "Portfolio market values.", "Track valuation multiples"),
+        },
+        "stages": {"10% Concept": [], "30% Preliminary": [], "60% Detailed": ["Lender technical diligence support"],
+                   "90% Pre-final": [], "IFC": ["IFC packages ahead of NTP"]},
+    },
+    "Projects": {
+        "name": "Project milestone",
+        "roles": {
+            "engineering": R("Low", "Reference point for design benchmarks and competitor activity.", "Capture lessons learned and benchmarks"),
+            "developer": R("Low", "Competitor activity.", "Benchmark timelines and configuration"),
+            "epc": R("Low", "Competitor activity.", "Benchmark schedule and costs"),
+            "utility": R("Low", "New resources on the system.", "Update models"),
+            "investor": R("Low", "Operating asset additions.", "-"),
+            "oem": R("Low", "Reference installations.", "-"),
+            "largeload": R("Low", "Regional supply additions.", "-"),
+            "owner": R("Low", "Fleet benchmarks.", "-"),
+        },
+        "stages": {s: [] for s in STAGES},
+    },
+}
+GENERIC["News"] = GENERIC["Projects"]
+GENERIC["Policy & Regulation"] = {
+    "name": "Policy or regulatory change",
+    "roles": {r: R("Medium", "Regulatory change that may alter requirements, costs or timelines.",
+                   "Read the source order/notice and confirm applicability", "Log in the regulatory register with an owner and due date")
+              for r in ROLES},
+    "stages": {"10% Concept": ["Applicability screen"], "30% Preliminary": ["Update Basis of Design if applicable"],
+               "60% Detailed": [], "90% Pre-final": [], "IFC": []},
+}
+
+
+def match_playbooks(title: str, summary: str = "", sectors=None, max_n: int = 2):
+    """Return playbooks triggered by the text (headline hits rank above summary-only hits)."""
+    title = title or ""
+    text = f"{title} {summary or ''}"
+    hits = []
+    for pb in PLAYBOOKS:
+        if pb["_rx"].search(title):
+            hits.append((2, pb))
+        elif pb["_rx"].search(text):
+            hits.append((1, pb))
+    hits.sort(key=lambda x: -x[0])
+    return [pb for _, pb in hits[:max_n]]
+
+
+def perspective(item: dict, role: str):
+    """Combined view for one item and one role: list of (source_name, guidance, stages, playbook_or_None)."""
+    is_tender = item.get("type") == "RFP / Tender"
+    pbs = match_playbooks(item.get("title", ""), item.get("summary", ""), item.get("sectors"), max_n=1 if is_tender else 2)
+    out = []
+    if is_tender:                      # a tender is first an opportunity, then a set of rules to design to
+        gen = GENERIC["RFP / Tender"]
+        out.append((gen["name"], gen["roles"][role], gen["stages"], None))
+    for pb in pbs:
+        g = pb["roles"].get(role)
+        if g:
+            out.append((pb["name"], g, pb["stages"], pb))
+    if not out:
+        gen = GENERIC.get(item.get("type"), GENERIC["News"])
+        out.append((gen["name"], gen["roles"][role], gen["stages"], None))
+    return out
+
+
+def severity_of(views) -> str:
+    best = max((SEV_ORDER[g["severity"]] for _, g, _, _ in views), default=1)
+    return {3: "High", 2: "Medium", 1: "Low"}[best]
+
+# ======================================================================
 # core/newspaper.py
 # ======================================================================
 # Broadsheet-style PDF newspaper of the latest energy news.
@@ -1219,6 +1849,48 @@ section[data-testid="stSidebar"] [role="radiogroup"] label:has(input:checked) {{
 section[data-testid="stSidebar"] [role="radiogroup"] label:has(input:checked) p {{ color:{DARK_RED} !important; font-weight:600; }}
 section[data-testid="stSidebar"] label[data-testid="stWidgetLabel"] p {{ font-size:12.5px !important; font-weight:600; color:{MUTED} !important; }}
 section[data-testid="stSidebar"] .stButton button {{ border-radius:10px; border:1px solid {LINE}; font-weight:600; }}
+/* ===== stakeholder intel ===== */
+.st-key-rolebar {{ padding: 2px 0 6px 0; }}
+.st-key-rolebar [role="radiogroup"] {{ display:flex; flex-wrap:wrap; gap:8px; }}
+.st-key-rolebar label {{ margin:0 !important; padding: 9px 16px !important; border-radius:12px; border:1px solid {LINE}; background:#fff; cursor:pointer; }}
+.st-key-rolebar label > div:first-child {{ display:none !important; }}
+.st-key-rolebar label p {{ font-size:14px !important; font-weight:600 !important; color:{TEXT} !important; white-space:nowrap; }}
+.st-key-rolebar label:hover {{ border-color:#F6C7C2; }}
+.st-key-rolebar label:has(input:checked) {{ background: linear-gradient(135deg, {ORANGE}, {RED}); border-color:{RED}; box-shadow:0 6px 14px -8px rgba(229,55,43,.7); }}
+.st-key-rolebar label:has(input:checked) p {{ color:#fff !important; }}
+.rolecard {{ background:{INK}; border-radius:18px; padding:22px 26px; margin-top:4px; }}
+.rolecard h3 {{ color:#fff !important; font-size:22px !important; font-weight:800 !important; margin:10px 0 6px 0 !important; padding:0 !important; letter-spacing:-.02em; }}
+.rolecard p {{ color:#D6D3D1 !important; font-size:14.5px; margin:0; line-height:1.55; max-width:980px; }}
+.rolecard .kick {{ background:rgba(255,122,47,.18) !important; color:#FFB547 !important; }}
+.icard {{ background:#fff; border:1px solid {LINE}; border-left:5px solid {RED}; border-radius:16px; padding:18px 22px; margin-bottom:14px; }}
+.ihead {{ display:flex; justify-content:space-between; gap:18px; align-items:flex-start; }}
+.icard .dline {{ font-size:11.5px; font-weight:700; letter-spacing:.06em; text-transform:uppercase; color:{RED}; }}
+.icard a.tt {{ display:block; font-family:{DISPLAY_STACK} !important; font-size:19px; font-weight:700; color:{INK} !important; text-decoration:none;
+  line-height:1.3; margin:5px 0 6px 0; letter-spacing:-.01em; }}
+.icard a.tt:hover {{ color:{RED} !important; }}
+.icard .sm {{ font-size:12.5px; }}
+.sevbig {{ flex:0 0 auto; font-size:12px; font-weight:700; letter-spacing:.06em; text-transform:uppercase; border:1.5px solid; border-radius:999px; padding:5px 12px; white-space:nowrap; }}
+.blk {{ background:#FBFAF8; border:1px solid #F1EFEB; border-radius:12px; padding:14px 16px; margin-top:12px; }}
+.blk.lib {{ background:#fff; }}
+.pbb {{ display:inline-block; font-size:13px; font-weight:700; color:{INK}; background:#fff; border:1px solid {LINE}; padding:4px 10px; border-radius:8px; margin-right:8px; }}
+.pbb.gen {{ color:#57534E; }}
+.bod {{ font-size:12px; color:{MUTED}; margin-right:8px; }}
+.sev {{ display:inline-block; font-size:11px; font-weight:700; color:#fff; padding:3px 9px; border-radius:6px; letter-spacing:.04em; text-transform:uppercase; vertical-align:1px; }}
+.what {{ font-size:13.5px; color:#57534E; margin-top:10px; line-height:1.5; }}
+.imp {{ font-size:14.5px; color:{INK}; margin-top:8px; line-height:1.5; }}
+.acts {{ margin:8px 0 0 0; padding-left:0; list-style:none; }}
+.acts li {{ position:relative; padding-left:26px; margin:6px 0; font-size:14px; color:{TEXT}; line-height:1.45; }}
+.acts li:before {{ content:""; position:absolute; left:0; top:2px; width:15px; height:15px; border:2px solid {RED}; border-radius:4px; }}
+.stg {{ display:grid; grid-template-columns: repeat(5, minmax(0,1fr)); gap:8px; margin-top:12px; }}
+.stg > div {{ background:#fff; border:1px dashed #E2DFD9; border-radius:10px; padding:8px 10px; min-height:44px; }}
+.stg > div.on {{ border:1px solid #F6C7C2; background:#FFF6F4; }}
+.stg b {{ display:block; font-size:12px; color:{MUTED}; margin-bottom:4px; letter-spacing:.04em; }}
+.stg > div.on b {{ color:{RED}; }}
+.stg span {{ display:block; font-size:12.5px; color:{INK}; line-height:1.4; margin-top:3px; }}
+.smx td {{ font-size:13px; }}
+.smx .st {{ background:#FFF6F4; border:1px solid #F6C7C2; border-radius:8px; padding:6px 8px; margin-bottom:6px; color:{INK}; line-height:1.4; }}
+.smx .na {{ color:#C9C6C0; }}
+.smx .pbn b {{ color:{INK}; font-size:13.5px; }}
 /* ===== plotly cards ===== */
 div[data-testid="stPlotlyChart"] {{ background:#fff; border:1px solid {LINE}; border-radius:16px; padding:8px; }}
 /* ===== newspaper preview ===== */
@@ -1259,6 +1931,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import pandas as pd  # noqa: E402
+import requests  # noqa: E402
 import plotly.express as px  # noqa: E402
 import streamlit as st  # noqa: E402
 
@@ -1266,7 +1939,7 @@ import streamlit as st  # noqa: E402
 REFRESH_SEC = 600
 PAGE_SIZE = 25
 CONTACT = "mailto:sales@example.com"     # change to your sales address
-PAGES = ["Live News", "RFPs & Tenders", "Regulation", "Deals & PPAs", "Analytics", "Newspaper", "Sources"]
+PAGES = ["Live News", "Stakeholder Intel", "RFPs & Tenders", "Regulation", "Deals & PPAs", "Analytics", "Newspaper", "Sources"]
 TECHS = ["Solar", "BESS", "Wind", "Data Center", "Grid", "Hydrogen"]
 PAGE_INTRO = {
     "Live News": ("Live market intelligence", "Every Solar, Storage, Wind and Data Center headline from {n} sources, "
@@ -1276,6 +1949,8 @@ PAGE_INTRO = {
     "Regulation": ("Market regulation", "FERC, CERC, MNRE, state PUCs, Ofgem and the EU: the rules that move "
                    "interconnection, tariffs and procurement."),
     "Deals & PPAs": ("Deals & PPAs", "M&A, project finance, offtake agreements and construction milestones."),
+    "Stakeholder Intel": ("Stakeholder intelligence", "What today's regulations and market moves mean for each kind of firm, "
+                          "with the actions to take and, for engineering firms, the impact at each design stage from 10% to IFC."),
     "Analytics": ("Market analytics", "Where activity is concentrating, by technology, market and time."),
     "Newspaper": ("The Energy Daily", "Today's energy news, typeset as a print-ready broadsheet you can download and share."),
     "Sources": ("Source health", "Every feed Sunstripe Intel watches and how it is performing right now."),
@@ -1454,6 +2129,10 @@ with st.container(key="appbar"):
                            format_func=lambda c: f"🌍  All countries · {int(ccount.sum())}" if c == ALL_C
                            else f"{flag(c)}  {c} · {int(ccount.get(c, 0))}")
     status = None
+    intel_tech = "All tech"
+    if page == "Stakeholder Intel":
+        intel_tech = a3.radio("Technology focus", ["All tech", "Solar", "BESS", "Wind", "Data Center"], horizontal=True,
+                              label_visibility="collapsed", key="intel_tech")
     if page == "RFPs & Tenders":
         status = a3.radio("Status", ["Open", "Closing ≤14d", "Closed", "All"], horizontal=True,
                           label_visibility="collapsed", key="status")
@@ -1824,6 +2503,182 @@ elif page in ("Regulation", "Deals & PPAs"):
     csv_export(frame, page.split()[0].lower())
     report(frame, page)
     news_table(frame, page)
+
+elif page == "Stakeholder Intel":
+    SEV_COL = {"High": RED, "Medium": "#F59E0B", "Low": "#A8A29E"}
+    role_keys = list(ROLES)
+    with st.container(key="rolebar"):
+        role = st.radio("Perspective", role_keys, index=0, horizontal=True, label_visibility="collapsed", key="role",
+                        format_func=lambda r: ROLES[r][0])
+    rname, rdesc = ROLES[role]
+    frame = df if intel_tech == "All tech" or df.empty else df[df["sectors"].apply(lambda v: intel_tech in v)]
+
+    @st.cache_data(ttl=REFRESH_SEC, show_spinner=False, max_entries=64)
+    def analyse(ids: tuple, role: str, _frame):
+        rows = []
+        for _, r in _frame.iterrows():
+            views = perspective({"title": r["title"], "summary": r["summary"], "type": r["type"], "sectors": r["sectors"]}, role)
+            rows.append({"id": r["id"], "views": views, "sev": severity_of(views),
+                         "pbs": [v[3]["id"] for v in views if v[3]], "reg": any(v[3] for v in views)})
+        return rows
+
+    rows = analyse(tuple(frame["id"]), role, frame) if not frame.empty else []
+    by_id = {r["id"]: r for r in rows}
+    if rows:
+        frame = frame.assign(_sev=frame["id"].map(lambda i: SEV_ORDER[by_id[i]["sev"]]),
+                             _reg=frame["id"].map(lambda i: by_id[i]["reg"]))
+        frame = frame.sort_values(["_reg", "_sev", "published"], ascending=[False, False, False])
+    n_high = sum(r["sev"] == "High" for r in rows)
+    n_reg = sum(r["reg"] for r in rows)
+    active = {}
+    for r in rows:
+        for pid in r["pbs"]:
+            active[pid] = active.get(pid, 0) + 1
+    n_actions = sum(len(v[1]["actions"]) for r in rows for v in r["views"] if r["reg"])
+    kpis([(f"{len(rows):,}", "Items analysed", False), (f"{n_high}", f"High impact · {rname}", True),
+          (f"{n_reg}", "Regulatory / rule triggers", False), (f"{len(active)}", "Playbooks active", False),
+          (f"{n_actions}", "Recommended actions", False)])
+
+    pb_by_id = {pb["id"]: pb for pb in PLAYBOOKS}
+    radar = sorted(active.items(), key=lambda kv: -kv[1])[:5]
+    left = hbars("Regulatory radar", [(pb_by_id[k]["short"], v, str(v)) for k, v in radar])
+    sev_counts = {s: sum(r["sev"] == s for r in rows) for s in ["High", "Medium", "Low"]}
+    tot = sum(sev_counts.values()) or 1
+    segs = "".join(f'<div style="flex:{v};background:{SEV_COL[k]}">{v if v / tot > .05 else ""}</div>'
+                   for k, v in sev_counts.items() if v)
+    leg = "".join(f'<span><i style="background:{SEV_COL[k]}"></i>{k}</span>' for k in sev_counts)
+    mid = f'<div><h6>Impact on {esc(rname)}</h6><div class="stack">{segs}</div><div class="legend">{leg}</div></div>'
+    if role == "engineering":
+        stage_n = [(s.split()[0], sum(1 for k in active if pb_by_id[k]["stages"].get(s))) for s in STAGES]
+        right = columns_chart("Design stages affected", stage_n, hi=1)
+    else:
+        tech_n = [(t if t != "Data Center" else "DC", int(frame["sectors"].apply(lambda v, t=t: t in v).sum()) if not frame.empty else 0)
+                  for t in ["Solar", "BESS", "Wind", "Data Center"]]
+        right = columns_chart("Items by technology", tech_n, hi=0)
+    overview(left, mid, right)
+
+    st.markdown(f'<div class="rolecard"><div><div class="kick" style="background:{RED}14;color:{RED}">{esc(rname)} view</div>'
+                f'<h3>How today\'s news changes the work of {"an" if rname[0] in "AEIOU" else "a"} {esc(rname.lower())}</h3><p>{esc(rdesc)}. Guidance comes from '
+                f'curated playbooks written from standard industry practice; always confirm against the source order, '
+                f'standard or notification.</p></div></div>', unsafe_allow_html=True)
+
+    if role == "engineering" and active:
+        head = "".join(f"<th>{s}</th>" for s in STAGES)
+        body = ""
+        for k, n in sorted(active.items(), key=lambda kv: -kv[1]):
+            pb = pb_by_id[k]
+            cells = "".join("<td>" + ("".join(f"<div class='st'>{esc(x)}</div>" for x in pb["stages"].get(s, [])) or "<span class='na'>—</span>")
+                            + "</td>" for s in STAGES)
+            body += (f"<tr><td class='pbn'><b>{esc(pb['name'])}</b><div class='sm'>{esc(pb['bodies'])} · {n} item"
+                     f"{'s' if n != 1 else ''}</div></td>{cells}</tr>")
+        st.markdown(f'<div class="h2">Design-stage action matrix · {esc(BRAND)}</div><div class="h2sub">What changes in each '
+                    f'deliverable, from 10% concept to Issued for Construction, for the rules active in today\'s news</div>'
+                    f'<div class="tcard"><table class="ptable smx"><thead><tr><th style="width:230px">Rule / playbook</th>{head}'
+                    f'</tr></thead><tbody>{body}</tbody></table></div>', unsafe_allow_html=True)
+
+    heading("Impact briefs", f"{len(rows):,} items · rule-driven items first, then by impact and recency")
+    if frame.empty:
+        st.info("Nothing in view. Widen the timing, change the technology focus or clear a filter.")
+    else:
+        IP = 12
+        pages_n = max(1, -(-len(frame) // IP))
+        pg = min(st.session_state.get("pg_intel", 1), pages_n)
+        cards = []
+        for _, r in frame.iloc[(pg - 1) * IP: pg * IP].iterrows():
+            info = by_id[r["id"]]
+            blocks = ""
+            for name, g, stages, pb in info["views"]:
+                badge = (f'<span class="pbb">{esc(name)}</span><span class="bod">{esc(pb["bodies"])}</span>' if pb
+                         else f'<span class="pbb gen">{esc(name)}</span>')
+                acts = "".join(f"<li>{esc(a)}</li>" for a in g["actions"] if a and a != "-")
+                stage_html = ""
+                if role == "engineering" and any(stages.get(s) for s in STAGES):
+                    stage_html = '<div class="stg">' + "".join(
+                        f'<div class="{"on" if stages.get(s) else ""}"><b>{s.split()[0]}</b>'
+                        + "".join(f"<span>{esc(x)}</span>" for x in stages.get(s, [])) + "</div>" for s in STAGES) + "</div>"
+                what = f'<div class="what">{esc(pb["what"])}</div>' if pb else ""
+                blocks += (f'<div class="blk">{badge}<span class="sev" style="background:{SEV_COL[g["severity"]]}">{g["severity"]}</span>'
+                           f'{what}<div class="imp"><b>Impact:</b> {esc(g["impact"])}</div>'
+                           f'{f"<ul class=acts>{acts}</ul>" if acts else ""}{stage_html}</div>')
+            sevc = SEV_COL[info["sev"]]
+            cards.append(f'<div class="icard" style="border-left-color:{sevc}"><div class="ihead"><div>'
+                         f'<div class="dline">{r["published"]:%a %d %b %Y · %H:%M} UTC · {esc(str(r["publisher"]))}</div>'
+                         f'<a class="tt" href="{esc(r["link"])}" target="_blank">{esc(r["title"])}</a>'
+                         f'<div class="sm">{tags(r)} <span style="color:#6B6F76">📍 {esc(", ".join(r["countries"][:3]))}</span></div>'
+                         f'</div><span class="sevbig" style="color:{sevc};border-color:{sevc}">{info["sev"]} impact</span></div>'
+                         f'{blocks}</div>')
+        st.markdown("".join(cards), unsafe_allow_html=True)
+        if pages_n > 1:
+            c1, c2 = st.columns([5, 1], vertical_alignment="center")
+            c1.caption(f"Showing {(pg - 1) * IP + 1}–{min(pg * IP, len(frame))} of {len(frame):,}")
+            c2.number_input("Page", 1, pages_n, pg, key="pg_intel", label_visibility="collapsed")
+
+        # action register export
+        reg_rows = []
+        for _, r in frame.iterrows():
+            for name, g, stages, pb in by_id[r["id"]]["views"]:
+                for a in g["actions"]:
+                    if a and a != "-":
+                        reg_rows.append({"published_utc": r["published"].tz_localize(None) if r["published"].tzinfo is None
+                                         else r["published"].tz_convert(None), "headline": r["title"], "link": r["link"],
+                                         "perspective": rname, "playbook": name, "severity": g["severity"], "action": a,
+                                         "owner": "", "due": "", "status": "Open"})
+        if reg_rows:
+            export_slot.download_button("⤓  Action register", pd.DataFrame(reg_rows).to_csv(index=False).encode(),
+                                        file_name=f"Sunstripe_Intel_action_register_{role}_{datetime.now():%Y%m%d}.csv",
+                                        mime="text/csv", use_container_width=True)
+
+    # ---- optional AI deep-dive
+    api_key = _secret("ANTHROPIC_API_KEY")
+    st.markdown('<div class="h2">AI deep-dive</div><div class="h2sub">A tailored brief for one item, written for the '
+                f'selected perspective{" and " + esc(BRAND) + "&#39;s design stages" if role == "engineering" else ""}</div>',
+                unsafe_allow_html=True)
+    if not api_key:
+        st.info("Add `ANTHROPIC_API_KEY` in **Manage app → Settings → Secrets** to enable AI deep-dives. "
+                "The playbook guidance above works without it.")
+    elif not frame.empty:
+        @st.cache_data(ttl=86400, show_spinner=False)
+        def ai_brief(item_id: str, role: str, title: str, summary: str, source: str, when: str, context: str):
+            model = _secret("ANTHROPIC_MODEL", "claude-sonnet-5-5")
+            firm = (f"The reader works at {BRAND}, an engineering firm delivering design and engineering services at "
+                    "10%, 30%, 60%, 90% and IFC (Issued for Construction) stages for utility-scale solar, BESS, wind and "
+                    "large-load projects.") if role == "engineering" else f"The reader is a {ROLES[role][0]}."
+            prompt = (f"{firm}\n\nNews item ({when}, {source}):\nTitle: {title}\nSummary: {summary}\n\nRelevant playbook context:\n"
+                      f"{context}\n\nWrite a concise brief with these headings: What changed; Who is affected; Impact on "
+                      f"{ROLES[role][0]}; Actions (now / next 30 days / next 90 days)"
+                      + ("; Impact by design stage (10%, 30%, 60%, 90%, IFC)" if role == "engineering" else "")
+                      + "; Open questions to verify. Use standard industry engineering practice. Be specific and practical. "
+                        "Do not invent docket numbers, dates or thresholds; say what must be confirmed in the source.")
+            resp = requests.post("https://api.anthropic.com/v1/messages", timeout=90, headers={
+                "x-api-key": api_key, "anthropic-version": "2023-06-01", "content-type": "application/json"},
+                json={"model": model, "max_tokens": 1400, "messages": [{"role": "user", "content": prompt}]})
+            resp.raise_for_status()
+            return "".join(b.get("text", "") for b in resp.json().get("content", []))
+
+        opts = list(frame["id"].head(60))
+        titles = dict(zip(frame["id"], frame["title"]))
+        pick = st.selectbox("Item", opts, format_func=lambda i: titles[i][:120], key="ai_item")
+        if st.button("✨  Generate brief", type="primary"):
+            r = frame[frame["id"] == pick].iloc[0]
+            ctx = "\n".join(f"- {n}: {g['impact']} Actions: {'; '.join(g['actions'])}" for n, g, _, _ in by_id[pick]["views"])
+            try:
+                with st.spinner("Writing the brief…"):
+                    st.markdown(ai_brief(pick, role, r["title"], r["summary"] or "", str(r["publisher"]),
+                                         f"{r['published']:%d %b %Y %H:%M} UTC", ctx))
+            except Exception as ex:  # noqa: BLE001
+                st.error(f"AI brief unavailable: {ex}")
+
+    # ---- playbook library
+    with st.expander(f"Playbook library: all {len(PLAYBOOKS)} rules and market signals tracked, from the {rname.lower()} view"):
+        for pb in PLAYBOOKS:
+            if intel_tech != "All tech" and intel_tech not in pb["sectors"]:
+                continue
+            g = pb["roles"][role]
+            acts = "".join(f"<li>{esc(a)}</li>" for a in g["actions"] if a != "-")
+            st.markdown(f'<div class="blk lib"><span class="pbb">{esc(pb["name"])}</span><span class="bod">{esc(pb["bodies"])} · '
+                        f'{esc(pb["jurisdiction"])}</span><span class="sev" style="background:{SEV_COL[g["severity"]]}">'
+                        f'{g["severity"]}</span><div class="what">{esc(pb["what"])}</div><div class="imp"><b>Impact:</b> '
+                        f'{esc(g["impact"])}</div><ul class="acts">{acts}</ul></div>', unsafe_allow_html=True)
 
 elif page == "Analytics":
     _PF = FONT_STACK.replace("'", "")
