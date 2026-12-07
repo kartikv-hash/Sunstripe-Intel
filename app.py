@@ -1709,8 +1709,8 @@ html, body, .stApp, .stApp p, .stApp span, .stApp div, .stApp label, .stApp li, 
 .mast {{ margin: 0 -2.4rem; padding: 16px 2.4rem; background:#fff; display:grid; grid-template-columns: 1fr auto 1fr;
   align-items:center; border-bottom:1px solid {LINE}; }}
 .mast .brand {{ display:flex; align-items:center; gap:12px; }}
-.mast .name {{ font-family:{DISPLAY_STACK} !important; font-weight:800; font-size:22px; letter-spacing:-.02em; color:{INK}; line-height:1; }}
-.mast .name span {{ color:{RED}; font-family:{DISPLAY_STACK} !important; }}
+.mast .name {{ font-family:{DISPLAY_STACK} !important; font-weight:800; font-size:24px; letter-spacing:-.02em; color:{RED}; line-height:1; }}
+.mast .name span {{ color:{INK}; font-family:{DISPLAY_STACK} !important; }}
 .mast .tagl {{ font-size:12px; color:{MUTED}; margin-top:4px; letter-spacing:.01em; }}
 .mast .live {{ display:inline-flex; align-items:center; gap:8px; font-size:13px; font-weight:500; color:#3F3F46;
   background:{CANVAS}; border:1px solid {LINE}; padding:6px 14px; border-radius:999px; }}
@@ -1910,8 +1910,8 @@ div[data-testid="stPlotlyChart"] {{ background:#fff; border:1px solid {LINE}; bo
 .paper p {{ font-size:14px; line-height:1.45; color:#222 !important; margin:0 0 10px 0; text-align:justify; }}
 /* ===== login ===== */
 .login {{ max-width:440px; margin: 10vh auto 0 auto; padding:30px; background:#fff; border:1px solid {LINE}; border-radius:18px; text-align:center; }}
-.login .name {{ font-family:{DISPLAY_STACK} !important; font-weight:800; font-size:24px; color:{INK}; margin-top:10px; }}
-.login .name span {{ color:{RED}; }}
+.login .name {{ font-family:{DISPLAY_STACK} !important; font-weight:800; font-size:26px; color:{RED}; margin-top:4px; }}
+.login .name span {{ color:{INK}; }}
 """
 
 # Streamlit's markdown ends an HTML block at the first blank line, so the style block must not contain any.
@@ -1975,7 +1975,7 @@ def gate() -> bool:
         return True
     if st.session_state.get("authed"):
         return True
-    st.markdown(f'<div class="login">{LOGO}<div class="name">{BRAND} <span>{BRAND_SUFFIX}</span></div>'
+    st.markdown(f'<div class="login"><div class="name">{BRAND} <span>{BRAND_SUFFIX}</span></div>'
                 f'<p style="margin:6px 0 0 0;color:#6B6F76">Sign in with your Sunstripe account.</p></div>',
                 unsafe_allow_html=True)
     _, mid, _ = st.columns([1, 1.1, 1])
@@ -2053,7 +2053,7 @@ def masthead():
         st.rerun(scope="app")
     ok = sum(s["ok"] for s in statuses)
     who = esc(st.session_state.get("user", ""))
-    st.markdown(f'<div class="mast"><div class="brand">{LOGO}<div><div class="name">{BRAND} <span>{BRAND_SUFFIX}</span></div>'
+    st.markdown(f'<div class="mast"><div class="brand"><div><div class="name">{BRAND} <span>{BRAND_SUFFIX}</span></div>'
                 f'<div class="tagl">Energy market intelligence</div></div></div>'
                 f'<div class="live"><span class="dot"></span>Live · updated {int(age // 60)} min ago · {ok}/{len(statuses)} sources</div>'
                 f'<div class="r">{f"<span class=who>{who}</span>" if who else ""}<a class="sub" href="{CONTACT}">Subscribe</a></div>'
