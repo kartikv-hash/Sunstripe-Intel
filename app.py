@@ -1,6 +1,11 @@
 """GridPulse - live Solar / BESS / Wind / Data Center news, RFP and market-regulation intelligence."""
 import html
+import sys
 import time
+from pathlib import Path
+
+# Make sure the repo root (where core/ and ui/ live) is importable on any host.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from datetime import datetime, timedelta, timezone
 
 import pandas as pd
