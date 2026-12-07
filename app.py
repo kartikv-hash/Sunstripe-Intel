@@ -1650,7 +1650,7 @@ class Edition:
 def take_box(views, sev, role, width=COL_W):
     """Boxed 'Engineering take' (or other perspective) placed under a story."""
     lab = ROLES[role][0].upper()
-    parts = [Paragraph(f"{clean(lab)} TAKE &middot; {sev.upper()} IMPACT", S["takeh"]),
+    parts = [Paragraph(f"&#9650; ACTIONS FOR THIS STORY &middot; {clean(lab)} &middot; {sev.upper()} IMPACT", S["takeh"]),
              Paragraph(clean(views[0][1]["impact"]), S["takei"])]
     acts = []
     for _, g, _, _ in views:
@@ -1674,13 +1674,15 @@ ROLE_SHORT = {"engineering": "Engineering", "developer": "Developer", "epc": "EP
 
 
 def take_box_all(ap, width=COL_W):
-    rows = [[Paragraph("ALL PERSPECTIVES", S["takeh"]), "", ""]]
+    rows = [[Paragraph("&#9650; ACTIONS FOR THIS STORY &middot; ALL PERSPECTIVES", S["takeh"]), "", ""]]
     for role_, (vs, sev) in ap.items():
         act = next((a for v in vs for a in v[1]["actions"] if a and a != "-"), "Monitor")
+        if len(act) > 78:
+            act = act[:78].rsplit(" ", 1)[0] + "..."
         rows.append([Paragraph(f"<b>{ROLE_SHORT[role_]}</b>", S["takes"]),
                      Paragraph(f"<b>{sev[0]}</b>", ParagraphStyle("sv", parent=S["takes"],
                                textColor=REDC if sev == "High" else (colors.HexColor("#B45309") if sev == "Medium" else GREY))),
-                     Paragraph(clean(act), ParagraphStyle("ta", parent=S["takea"], fontSize=7.4, leading=8.8, leftIndent=0))])
+                     Paragraph(clean(act), ParagraphStyle("ta", parent=S["takea"], fontSize=7, leading=8.2, leftIndent=0))])
     t = Table(rows, colWidths=[width * .27, width * .07, width * .66])
     t.setStyle(TableStyle([("SPAN", (0, 0), (-1, 0)), ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#FFF6EE")),
                            ("LINEBEFORE", (0, 0), (0, -1), 2.2, REDC), ("BOX", (0, 0), (-1, -1), .3, RULE),
@@ -1707,9 +1709,9 @@ def story_block(r, ed: Edition, size="h2", with_summary=True, take=None):
         extra.append(f"<b>Bid due:</b> {pd.Timestamp(r['deadline']):%d %b %Y}")
     if extra:
         out.append(Paragraph(" &nbsp;|&nbsp; ".join(extra), S["body"]))
-    if take is not None:
-        out += [Spacer(1, 2), take, Spacer(1, 2)]
     out.append(Paragraph(f'<a href="{escape(r["link"])}">READ MORE &raquo;</a>', S["more"]))
+    if take is not None:
+        out += [take, Spacer(1, 4)]
     return out
 
 
@@ -1803,6 +1805,23 @@ def pick_lead(df: pd.DataFrame):
     return df.loc[score.idxmax()]
 
 
+class NeedSpace(Flowable):
+    """Zero-size marker: if less than `h` points remain in the frame, move on to the next frame."""
+
+    def __init__(self, h):
+        super().__init__()
+        self.h = h
+
+    def wrap(self, aw, ah):
+        return (0, 0) if ah >= self.h else (0, ah + 1)
+
+    def split(self, aw, ah):
+        return []
+
+    def draw(self):
+        pass
+
+
 class _EndMarker(Flowable):
     """Zero-size flowable placed last; the doc template records where it landed."""
 
@@ -1851,7 +1870,7 @@ def build_newspaper(df: pd.DataFrame, edition: str = "Global Edition", brand: st
     def render(n_fill: int):
         buf = io.BytesIO()
         pdf = _render(main, filler.head(n_fill) if n_fill else pd.DataFrame(), buf, ed, edition, brand, kicker,
-                      tender_rows if not role else min(tender_rows, 6), role)
+                      tender_rows if not role else min(tender_rows, 4), role)
         return pdf, buf.getvalue()
 
     doc, data = render(0)
@@ -1926,7 +1945,7 @@ def _render(df, filler, buf, ed, edition, brand, kicker, tender_rows, role=None)
         sev_n = {k: sum(1 for i in df["id"] if VIEWS[i][1] == k) for k in ("High", "Medium", "Low")}
         ranked = df.assign(_s=df["id"].map(lambda i: SEV_ORDER[VIEWS[i][1]]),
                            _r=df["id"].map(lambda i: any(x[3] for x in VIEWS[i][0])))
-        ranked = ranked.sort_values(["_r", "_s", "published"], ascending=[False, False, False]).head(6)
+        ranked = ranked.sort_values(["_r", "_s", "published"], ascending=[False, False, False]).head(5)
         col1 = [Paragraph("TOP DEVELOPMENTS", S["exh"])]
         for i, (_, r) in enumerate(ranked.iterrows(), 1):
             col1.append(Paragraph(f'<b>{i}.</b> <a href="{escape(r["link"])}"><b>{clean(r["title"])}</b></a> '
@@ -1965,7 +1984,8 @@ def _render(df, filler, buf, ed, edition, brand, kicker, tender_rows, role=None)
     if lead is not None:
         rest = df[df["id"] != lead["id"]]
         top.append(Paragraph(f"LEAD STORY &middot; {ed.stamp(lead['published'])}", S["by"]))
-        top.append(Paragraph(f'<a href="{escape(lead["link"])}">{clean(lead["title"])}</a>', S["lead"]))
+        top.append(Paragraph(f'<a href="{escape(lead["link"])}">{clean(lead["title"])}</a>',
+                             S["lead"] if not role else ParagraphStyle("lead2", parent=S["lead"], fontSize=30, leading=32)))
         if clean(lead.get("summary", "")):
             top.append(Paragraph(clean(lead["summary"]), S["deck"]))
         cap = cap_text(lead)
@@ -1977,7 +1997,7 @@ def _render(df, filler, buf, ed, edition, brand, kicker, tender_rows, role=None)
         top += [Spacer(1, 4), section_bar(f"TENDER WATCH  |  {len(tenders)} LATEST RFPs, AUCTIONS & BIDS", full_w), Spacer(1, 3),
                 tender_table(tenders, full_w, ed)]
     body_top_limit = H - M - MAST_H
-    top_h = min(height_of(top, full_w) + 12, body_top_limit - 110 * mm)
+    top_h = min(height_of(top, full_w) + 12, body_top_limit - 125 * mm)
     body_top = body_top_limit - top_h
     top = [KeepInFrame(full_w, top_h - 6, top, mode="shrink")] if top else top
 
@@ -2081,6 +2101,7 @@ def _render(df, filler, buf, ed, edition, brand, kicker, tender_rows, role=None)
         c.restoreState()
 
     top_frame = Frame(M, body_top, full_w, top_h, id="top", leftPadding=0, rightPadding=0, topPadding=2, bottomPadding=2)
+    col_h_min = body_top - M - FOOT - 3 * mm - 6          # shortest column (front page), minus frame padding
     front_cols = [Frame(M + i * (COL_W + GUTTER), M + FOOT, COL_W, body_top - M - FOOT - 3 * mm, id=f"f{i}",
                         leftPadding=0, rightPadding=0, topPadding=4, bottomPadding=0) for i in range(NCOLS)]
     inner_cols = [Frame(M + i * (COL_W + GUTTER), M + FOOT, COL_W, H - 2 * M - FOOT - 12 * mm, id=f"i{i}",
@@ -2107,15 +2128,24 @@ def _render(df, filler, buf, ed, edition, brand, kicker, tender_rows, role=None)
                           PageTemplate("inner", inner_cols, onPage=inner),
                           PageTemplate("annex", [full_frame], onPage=annex_page)])
 
+    def story_unit(head, r, size):
+        """A story and its actions as one block: never split, never separated; starts a new column if it doesn't fit."""
+        take = take_for(r)
+        block = head + story_block(r, ed, size, take=take) + [rule(.3, RULE, 2)]
+        bh = height_of(block, COL_W)
+        if bh > col_h_min:                       # too tall for a column: drop the summary first
+            block = head + story_block(r, ed, size, with_summary=False, take=take_for(r)) + [rule(.3, RULE, 2)]
+            bh = height_of(block, COL_W)
+        return [NeedSpace(min(bh, col_h_min)), KeepInFrame(COL_W, col_h_min, block, mode="shrink")]
+
     flow = list(top) + [FrameBreak(), NextPageTemplate("inner")]
     buckets = {k: [] for k, _ in SECTIONS}
     for _, r in rest.iterrows():
         buckets[bucket_of(r)].append(r)
     for key, title in SECTIONS:
         for i, r in enumerate(buckets[key]):
-            block = story_block(r, ed, "h1" if i == 0 else "h2", take=take_for(r)) + [rule(.3, RULE, 2)]
-            head = ([section_bar(title), Spacer(1, 5)] if i == 0 else []) + block[:3]
-            flow += [KeepTogether(head + block[3:4])] + block[4:]
+            head = ([section_bar(title), Spacer(1, 5)] if i == 0 else [])
+            flow += story_unit(head, r, "h1" if i == 0 else "h2")
         if buckets[key]:
             flow.append(Spacer(1, 6))
     if not filler.empty:
@@ -2124,9 +2154,8 @@ def _render(df, filler, buf, ed, edition, brand, kicker, tender_rows, role=None)
         filler = filler.assign(_global=filler["_global"].fillna(False).astype(bool))
         for title, part in [("MORE FROM THE WIRE", filler[~filler["_global"]]), ("GLOBAL WIRE", filler[filler["_global"]])]:
             for i, (_, r) in enumerate(part.iterrows()):
-                block = story_block(r, ed, "h3", with_summary=True, take=take_for(r)) + [rule(.3, RULE, 2)]
-                head = ([section_bar(title), Spacer(1, 5)] if i == 0 else []) + block[:3]
-                flow += [KeepTogether(head + block[3:4])] + block[4:]
+                head = ([section_bar(title), Spacer(1, 5)] if i == 0 else [])
+                flow += story_unit(head, r, "h3")
     if df.empty and filler.empty:
         flow.append(Paragraph("No stories in this edition's window. Widen the period and print again.", S["h2"]))
     if role:
@@ -2631,10 +2660,14 @@ section[data-testid="stSidebar"] .stButton button {{ border-radius:10px; border:
 .hmx td.hm b {{ display:block; font-size:11px; letter-spacing:.05em; text-transform:uppercase; }}
 .hmx td.hm span {{ display:block; font-size:12px; color:{INK}; margin-top:3px; line-height:1.35; }}
 .rolecard .kick {{ display:inline-block; font-size:11px; font-weight:700; letter-spacing:.08em; text-transform:uppercase; padding:3px 9px; border-radius:6px; }}
-.ptable tr.hasab td {{ border-bottom:none; padding-bottom:6px; }}
-.ptable tr.abrow td {{ padding-top:0; }}
+.ptable tr.hasab td {{ border-bottom:none; padding-bottom:4px; }}
+.ptable tr.abrow td {{ padding-top:0; padding-bottom:18px; border-bottom:2px solid #E2DFD9; }}
 .ptable tr.abrow:hover td {{ background:transparent; }}
-.ptable tr.abrow .abox {{ margin-top:0; }}
+.ptable tr.abrow .abox {{ margin-top:6px; position:relative; }}
+.ptable tr.abrow .abox:before {{ content:""; position:absolute; top:-7px; left:22px; width:12px; height:12px; background:inherit;
+  border-left:1px solid #F8D5CF; border-top:1px solid #F8D5CF; transform:rotate(45deg); }}
+.ptable tr.abrow .abox.all:before {{ border-color:{LINE}; }}
+.ab-for {{ font-size:11px; font-weight:600; color:{MUTED}; text-transform:none; letter-spacing:0; margin-left:auto; }}
 /* ===== plotly cards ===== */
 div[data-testid="stPlotlyChart"] {{ background:#fff; border:1px solid {LINE}; border-radius:16px; padding:8px; }}
 /* ===== newspaper preview ===== */
@@ -3049,7 +3082,7 @@ def action_box(r):
             act = next((a for v in vs for a in v[1]["actions"] if a and a != "-"), "Monitor")
             cells += (f'<div class="pg-c" style="border-top-color:{SEV_C[sev]}"><div class="pg-h">{ROLE_ICON[role_]} {esc(ROLES[role_][0])}'
                       f'<span class="sev" style="background:{SEV_C[sev]}">{sev[0]}</span></div><div class="pg-a">{esc(act)}</div></div>')
-        return (f'<div class="abox all"><div class="ab-h">👁 All perspectives {badge}</div>'
+        return (f'<div class="abox all"><div class="ab-h">👁 Actions for this story · all perspectives {badge}</div>'
                 f'<div class="pgrid">{cells}</div></div>')
     views = perspective(item, viewas)
     sev = severity_of(views)
@@ -3067,7 +3100,7 @@ def action_box(r):
                             for s_ in STAGES if stages.get(s_))
         rows_html += (f'<div class="ab-row"><b>{esc(pb["short"] if pb else name)}</b>{chips}'
                       f'<ul>{"".join(f"<li>{esc(a)}</li>" for a in acts)}</ul></div>')
-    return (f'<div class="abox"><div class="ab-h">{ROLE_ICON[viewas]} {esc(ROLES[viewas][0])} · actions'
+    return (f'<div class="abox"><div class="ab-h">{ROLE_ICON[viewas]} Actions for this story · {esc(ROLES[viewas][0])}'
             f'<span class="sev" style="background:{SEV_C[sev]}">{sev}</span></div>'
             f'<div class="ab-imp">{esc(views[0][1]["impact"])}</div>{rows_html}</div>')
 
