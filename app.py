@@ -1226,9 +1226,13 @@ from reportlab.lib.enums import TA_JUSTIFY
 from reportlab.lib.pagesizes import A3
 from reportlab.lib.styles import ParagraphStyle
 from reportlab.lib.units import mm
-from reportlab.platypus import (BaseDocTemplate, Flowable, Frame, FrameBreak, KeepTogether, NextPageTemplate,
+from reportlab.platypus import (BaseDocTemplate, Flowable, Frame, FrameBreak, KeepInFrame, KeepTogether, NextPageTemplate,
                                 PageTemplate, Paragraph, Spacer, Table, TableStyle)
+from reportlab.graphics.charts.barcharts import HorizontalBarChart, VerticalBarChart
+from reportlab.graphics.shapes import Drawing, String
+from reportlab.platypus import PageBreak
 from reportlab.platypus.flowables import HRFlowable
+
 
 PAPER = colors.HexColor("#FCE9DC")
 INKC = colors.HexColor("#111111")
@@ -1296,6 +1300,19 @@ S = {
     "cell": ParagraphStyle("cell", fontName="Times-Roman", fontSize=9, leading=11, textColor=INKC),
     "cellr": ParagraphStyle("cellr", fontName="Helvetica-Bold", fontSize=7, leading=8.6, textColor=REDC),
     "cellb": ParagraphStyle("cellb", fontName="Helvetica-Bold", fontSize=7.2, leading=8.5, textColor=INKC),
+    "takeh": ParagraphStyle("takeh", fontName="Helvetica-Bold", fontSize=6.6, leading=8.2, textColor=REDC, spaceAfter=1.5),
+    "takei": ParagraphStyle("takei", fontName="Times-Italic", fontSize=8.4, leading=10.2, textColor=INKC, spaceAfter=1.5),
+    "takea": ParagraphStyle("takea", fontName="Times-Roman", fontSize=8.2, leading=9.8, textColor=INKC, leftIndent=7,
+                            bulletIndent=0, spaceAfter=0.6),
+    "takes": ParagraphStyle("takes", fontName="Helvetica-Bold", fontSize=6.2, leading=8, textColor=GREY),
+    "ah1": ParagraphStyle("ah1", fontName="Times-Bold", fontSize=34, leading=36, textColor=INKC, spaceAfter=2),
+    "ahs": ParagraphStyle("ahs", fontName="Helvetica-Bold", fontSize=8.5, leading=11, textColor=REDC, spaceAfter=8),
+    "tcell": ParagraphStyle("tcell", fontName="Times-Roman", fontSize=8.6, leading=10.4, textColor=INKC),
+    "tcellb": ParagraphStyle("tcellb", fontName="Times-Bold", fontSize=8.8, leading=10.6, textColor=INKC),
+    "tcells": ParagraphStyle("tcells", fontName="Helvetica", fontSize=6.6, leading=8, textColor=GREY),
+    "exh": ParagraphStyle("exh", fontName="Helvetica-Bold", fontSize=8.2, leading=10, textColor=REDC, spaceAfter=4),
+    "exi": ParagraphStyle("exi", fontName="Times-Roman", fontSize=9.6, leading=11.8, textColor=INKC, spaceAfter=3.5),
+    "small": ParagraphStyle("small", fontName="Times-Roman", fontSize=8.4, leading=10.4, textColor=INKC, spaceAfter=3),
     "more": ParagraphStyle("more", fontName="Helvetica-Bold", fontSize=6.6, leading=9, textColor=REDC, spaceAfter=6),
 }
 
@@ -1325,7 +1342,29 @@ class Edition:
         return f"{pd.Timestamp(ts).tz_convert(self.tz):{fmt}} {self.tzl}".upper().replace("·", "&middot;")
 
 
-def story_block(r, ed: Edition, size="h2", with_summary=True):
+def take_box(views, sev, role, width=COL_W):
+    """Boxed 'Engineering take' (or other perspective) placed under a story."""
+    lab = ROLES[role][0].upper()
+    parts = [Paragraph(f"{clean(lab)} TAKE &middot; {sev.upper()} IMPACT", S["takeh"]),
+             Paragraph(clean(views[0][1]["impact"]), S["takei"])]
+    acts = []
+    for _, g, _, _ in views:
+        acts += [a for a in g["actions"] if a and a != "-"]
+    for a in acts[:3]:
+        parts.append(Paragraph(clean(a), S["takea"], bulletText="\u2022"))
+    if role == "engineering":
+        stg = [st.split()[0] for st in STAGES if any(v[2].get(st) for v in views)]
+        if stg:
+            parts.append(Paragraph("DESIGN STAGES: " + " &middot; ".join(stg), S["takes"]))
+    t = Table([[parts]], colWidths=[width])
+    t.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#FFF6EE")),
+                           ("LINEBEFORE", (0, 0), (0, -1), 2.2, REDC), ("BOX", (0, 0), (-1, -1), .3, RULE),
+                           ("LEFTPADDING", (0, 0), (-1, -1), 5), ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+                           ("TOPPADDING", (0, 0), (-1, -1), 4), ("BOTTOMPADDING", (0, 0), (-1, -1), 4)]))
+    return t
+
+
+def story_block(r, ed: Edition, size="h2", with_summary=True, take=None):
     place = ", ".join(c for c in r["countries"][:2] if c != "Global")
     meta = clean(str(r["publisher"])).upper() + (f" &middot; {clean(place).upper()}" if place else "")
     out = [Paragraph(ed.stamp(r["published"]), S["date"]),
@@ -1342,8 +1381,60 @@ def story_block(r, ed: Edition, size="h2", with_summary=True):
         extra.append(f"<b>Bid due:</b> {pd.Timestamp(r['deadline']):%d %b %Y}")
     if extra:
         out.append(Paragraph(" &nbsp;|&nbsp; ".join(extra), S["body"]))
+    if take is not None:
+        out += [Spacer(1, 2), take, Spacer(1, 2)]
     out.append(Paragraph(f'<a href="{escape(r["link"])}">READ MORE &raquo;</a>', S["more"]))
     return out
+
+
+# ---------------------------------------------------------------- charts & annex tables
+def bar_chart(title, labels, values, w, h, horizontal=True, color=REDC):
+    d = Drawing(w, h)
+    d.add(String(0, h - 10, title.upper(), fontName="Helvetica-Bold", fontSize=7.5, fillColor=INKC))
+    if not values or max(values) <= 0:
+        d.add(String(0, h - 26, "No data in this edition.", fontName="Times-Italic", fontSize=8, fillColor=GREY))
+        return d
+    bc = HorizontalBarChart() if horizontal else VerticalBarChart()
+    if horizontal:
+        labels, values = labels[::-1], values[::-1]
+        bc.x, bc.y, bc.width, bc.height = 78, 4, w - 100, h - 22
+    else:
+        bc.x, bc.y, bc.width, bc.height = 22, 16, w - 30, h - 34
+    bc.data = [values]
+    bc.categoryAxis.categoryNames = [str(x)[:16] for x in labels]
+    bc.categoryAxis.labels.fontName = "Helvetica"
+    bc.categoryAxis.labels.fontSize = 6.8
+    bc.categoryAxis.strokeColor = RULE
+    bc.valueAxis.valueMin = 0
+    bc.valueAxis.labels.fontSize = 6
+    bc.valueAxis.strokeColor = RULE
+    bc.valueAxis.gridStrokeColor = colors.HexColor("#E8D3C4")
+    bc.valueAxis.visibleGrid = 1
+    bc.bars[0].fillColor = color
+    bc.bars[0].strokeColor = None
+    bc.barLabelFormat = "%d" if all(float(v).is_integer() for v in values) else "%.1f"
+    bc.barLabels.fontSize = 6.5
+    bc.barLabels.nudge = 7
+    if horizontal:
+        bc.barLabels.boxAnchor = "w"
+    d.add(bc)
+    return d
+
+
+def grid_table(rows, widths, header=True):
+    t = Table(rows, colWidths=widths, repeatRows=1 if header else 0)
+    style = [("VALIGN", (0, 0), (-1, -1), "TOP"), ("LINEBELOW", (0, 1), (-1, -1), .3, RULE),
+             ("LEFTPADDING", (0, 0), (-1, -1), 4), ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+             ("TOPPADDING", (0, 0), (-1, -1), 4), ("BOTTOMPADDING", (0, 0), (-1, -1), 4)]
+    if header:
+        style += [("LINEABOVE", (0, 0), (-1, 0), 1.5, INKC), ("LINEBELOW", (0, 0), (-1, 0), .8, INKC),
+                  ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#F6DCCB"))]
+    t.setStyle(TableStyle(style))
+    return t
+
+
+def hp(text):
+    return Paragraph(f"<b>{text}</b>", S["cellb"])
 
 
 def tender_table(rfp: pd.DataFrame, width: float, ed: Edition):
@@ -1408,7 +1499,7 @@ class _Doc(BaseDocTemplate):
 # ---------------------------------------------------------------- build
 def build_newspaper(df: pd.DataFrame, edition: str = "Global Edition", brand: str = "Sunstripe",
                     kicker: str = "THE ENERGY DAILY", max_per_section: int = 1000, pool: pd.DataFrame = None,
-                    tz: str = "UTC", tender_rows: int = 10) -> bytes:
+                    tz: str = "UTC", tender_rows: int = 10, role: str = None) -> bytes:
     """df: the edition's stories. pool: extra recent stories used only to fill leftover space on the last page."""
     df = df.sort_values("published", ascending=False).drop_duplicates("id")
     ed = Edition(tz)
@@ -1434,7 +1525,7 @@ def build_newspaper(df: pd.DataFrame, edition: str = "Global Edition", brand: st
     def render(n_fill: int):
         buf = io.BytesIO()
         pdf = _render(main, filler.head(n_fill) if n_fill else pd.DataFrame(), buf, ed, edition, brand, kicker,
-                      tender_rows)
+                      tender_rows if not role else min(tender_rows, 6), role)
         return pdf, buf.getvalue()
 
     doc, data = render(0)
@@ -1453,8 +1544,25 @@ def build_newspaper(df: pd.DataFrame, edition: str = "Global Edition", brand: st
     return best
 
 
-def _render(df, filler, buf, ed, edition, brand, kicker, tender_rows):
+def _render(df, filler, buf, ed, edition, brand, kicker, tender_rows, role=None):
     today = datetime.now(timezone.utc).astimezone(ed.tz)
+    full_w = W - 2 * M
+    # ---- per-story perspective (impact, actions, stages) for the chosen stakeholder
+    VIEWS = {}
+    if role:
+        for frame_ in (df, filler):
+            for _, r in (frame_.iterrows() if not frame_.empty else []):
+                v = perspective({"title": r["title"], "summary": r.get("summary", ""), "type": r["type"],
+                                 "sectors": r["sectors"]}, role)
+                VIEWS[r["id"]] = (v, severity_of(v))
+
+    def take_for(r, width=COL_W):
+        if not role or r["id"] not in VIEWS:
+            return None
+        v, sev = VIEWS[r["id"]]
+        if not any(x[3] for x in v) and sev == "Low":
+            return None
+        return take_box(v, sev, role, width)
     rfp = df[df["type"] == "RFP / Tender"] if not df.empty else df
     stats = [
         ("STORIES", f"{len(df) + len(filler):,}"),
@@ -1470,10 +1578,43 @@ def _render(df, filler, buf, ed, edition, brand, kicker, tender_rows):
                      [("Solar", "Solar"), ("BESS", "Storage"), ("Wind", "Wind"), ("Data Center", "Data centres")]}
     latest = df["published"].max() if not df.empty else None
 
-    # ---- front-page top block: lead story + tender table, sized to content
-    full_w = W - 2 * M
+    # ---- front-page top block: executive brief + lead story + tender table, sized to content
     lead = pick_lead(df)
     top = []
+    active = {}
+    if role and not df.empty:
+        for _, r in df.iterrows():
+            for name, g, stg, pb in VIEWS[r["id"]][0]:
+                if pb:
+                    a = active.setdefault(pb["id"], {"pb": pb, "n": 0, "g": g, "items": []})
+                    a["n"] += 1
+                    a["items"].append(r)
+        sev_n = {k: sum(1 for i in df["id"] if VIEWS[i][1] == k) for k in ("High", "Medium", "Low")}
+        ranked = df.assign(_s=df["id"].map(lambda i: SEV_ORDER[VIEWS[i][1]]),
+                           _r=df["id"].map(lambda i: any(x[3] for x in VIEWS[i][0])))
+        ranked = ranked.sort_values(["_r", "_s", "published"], ascending=[False, False, False]).head(6)
+        col1 = [Paragraph("TOP DEVELOPMENTS", S["exh"])]
+        for i, (_, r) in enumerate(ranked.iterrows(), 1):
+            col1.append(Paragraph(f'<b>{i}.</b> <a href="{escape(r["link"])}"><b>{clean(r["title"])}</b></a> '
+                                  f'<font size="6.8" color="#555555">{ed.stamp(r["published"], "%d %b · %H:%M")} &middot; '
+                                  f'{clean(str(r["publisher"])).upper()} &middot; {VIEWS[r["id"]][1].upper()}</font>', S["exi"]))
+        rl = ROLES[role][0]
+        col2 = [Paragraph(f"WHAT IT MEANS FOR {clean(rl).upper()}", S["exh"]),
+                Paragraph(f"<b>{sev_n['High']}</b> high-impact &middot; <b>{sev_n['Medium']}</b> medium &middot; "
+                          f"<b>{sev_n['Low']}</b> low-impact items in this edition.", S["exi"])]
+        for k, a in sorted(active.items(), key=lambda kv: -kv[1]["n"])[:4]:
+            col2.append(Paragraph(f"&bull; <b>{clean(a['pb']['short'])}</b> ({a['n']}): {clean(a['g']['impact'])}", S["exi"]))
+        if not active:
+            col2.append(Paragraph("No rule-driven items in this edition; see the stories and tenders below for opportunities.", S["exi"]))
+        techs = ["Solar", "BESS", "Wind", "Data Center", "Grid"]
+        chart = bar_chart("Stories by technology", techs, [int(df["sectors"].apply(lambda v, t=t: t in v).sum()) for t in techs],
+                          full_w * .24, 46 * mm)
+        brief = Table([[col1, col2, chart]], colWidths=[full_w * .42, full_w * .34, full_w * .24])
+        brief.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP"), ("BOX", (0, 0), (-1, -1), .8, INKC),
+                                   ("LINEBEFORE", (1, 0), (-1, -1), .4, RULE), ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#FFF6EE")),
+                                   ("LEFTPADDING", (0, 0), (-1, -1), 7), ("RIGHTPADDING", (0, 0), (-1, -1), 7),
+                                   ("TOPPADDING", (0, 0), (-1, -1), 6), ("BOTTOMPADDING", (0, 0), (-1, -1), 6)]))
+        top += [section_bar(f"EXECUTIVE BRIEF  |  {clean(rl).upper()} PERSPECTIVE", full_w), Spacer(1, 3), brief, Spacer(1, 8)]
     rest = df
     if lead is not None:
         rest = df[df["id"] != lead["id"]]
@@ -1490,8 +1631,9 @@ def _render(df, filler, buf, ed, edition, brand, kicker, tender_rows):
         top += [Spacer(1, 4), section_bar(f"TENDER WATCH  |  {len(tenders)} LATEST RFPs, AUCTIONS & BIDS", full_w), Spacer(1, 3),
                 tender_table(tenders, full_w, ed)]
     body_top_limit = H - M - MAST_H
-    top_h = min(height_of(top, full_w) + 12, body_top_limit - 120 * mm)
+    top_h = min(height_of(top, full_w) + 12, body_top_limit - 110 * mm)
     body_top = body_top_limit - top_h
+    top = [KeepInFrame(full_w, top_h - 6, top, mode="shrink")] if top else top
 
     def paper_bg(c):
         c.setFillColor(PAPER)
@@ -1599,8 +1741,25 @@ def _render(df, filler, buf, ed, edition, brand, kicker, tender_rows):
                         leftPadding=0, rightPadding=0, topPadding=6, bottomPadding=0) for i in range(NCOLS)]
     doc = _Doc(buf, pagesize=A3, leftMargin=M, rightMargin=M, topMargin=M, bottomMargin=M,
                title=f"{brand} {kicker.title()} - {today:%d %b %Y}", author=brand)
+    def annex_page(c, doc):
+        c.saveState()
+        paper_bg(c)
+        c.setFillColor(INKC)
+        c.setFont("Times-Bold", 16)
+        c.drawString(M, H - M - 5 * mm, brand)
+        c.setFont("Helvetica-Bold", 7.5)
+        c.drawCentredString(W / 2, H - M - 4.5 * mm, "INTELLIGENCE ANNEX  |  " + clean(edition).replace("&amp;", "&").upper()[:70])
+        c.drawRightString(W - M, H - M - 4.5 * mm, f"{today:%A, %d %B %Y}".upper())
+        c.setLineWidth(2)
+        c.line(M, H - M - 8 * mm, W - M, H - M - 8 * mm)
+        footer(c, doc)
+        c.restoreState()
+
+    full_frame = Frame(M, M + FOOT, full_w, H - 2 * M - FOOT - 12 * mm, id="full", leftPadding=0, rightPadding=0,
+                       topPadding=6, bottomPadding=0)
     doc.addPageTemplates([PageTemplate("front", [top_frame] + front_cols, onPage=front),
-                          PageTemplate("inner", inner_cols, onPage=inner)])
+                          PageTemplate("inner", inner_cols, onPage=inner),
+                          PageTemplate("annex", [full_frame], onPage=annex_page)])
 
     flow = list(top) + [FrameBreak(), NextPageTemplate("inner")]
     buckets = {k: [] for k, _ in SECTIONS}
@@ -1608,10 +1767,9 @@ def _render(df, filler, buf, ed, edition, brand, kicker, tender_rows):
         buckets[bucket_of(r)].append(r)
     for key, title in SECTIONS:
         for i, r in enumerate(buckets[key]):
-            block = story_block(r, ed, "h1" if i == 0 else "h2") + [rule(.3, RULE, 2)]
-            if i == 0:
-                block = [section_bar(title), Spacer(1, 5)] + block
-            flow.append(KeepTogether(block))
+            block = story_block(r, ed, "h1" if i == 0 else "h2", take=take_for(r)) + [rule(.3, RULE, 2)]
+            head = ([section_bar(title), Spacer(1, 5)] if i == 0 else []) + block[:3]
+            flow += [KeepTogether(head + block[3:4])] + block[4:]
         if buckets[key]:
             flow.append(Spacer(1, 6))
     if not filler.empty:
@@ -1620,15 +1778,142 @@ def _render(df, filler, buf, ed, edition, brand, kicker, tender_rows):
         filler = filler.assign(_global=filler["_global"].fillna(False).astype(bool))
         for title, part in [("MORE FROM THE WIRE", filler[~filler["_global"]]), ("GLOBAL WIRE", filler[filler["_global"]])]:
             for i, (_, r) in enumerate(part.iterrows()):
-                block = story_block(r, ed, "h3", with_summary=True) + [rule(.3, RULE, 2)]
-                if i == 0:
-                    block = [section_bar(title), Spacer(1, 5)] + block
-                flow.append(KeepTogether(block))
+                block = story_block(r, ed, "h3", with_summary=True, take=take_for(r)) + [rule(.3, RULE, 2)]
+                head = ([section_bar(title), Spacer(1, 5)] if i == 0 else []) + block[:3]
+                flow += [KeepTogether(head + block[3:4])] + block[4:]
     if df.empty and filler.empty:
         flow.append(Paragraph("No stories in this edition's window. Widen the period and print again.", S["h2"]))
+    if role:
+        flow += _annex(df, filler, ed, edition, role, VIEWS, full_w)
     flow.append(_EndMarker())
     doc.build(flow)
     return doc
+
+
+def _annex(df, filler, ed, edition, role, VIEWS, full_w):
+    """Full-width intelligence pages: snapshot charts, regulatory radar, design-stage matrix, action register,
+    tender pipeline, sources & method."""
+    rl = ROLES[role][0]
+    allx = pd.concat([df, filler], ignore_index=True) if not filler.empty else df
+    out = [NextPageTemplate("annex"), PageBreak(),
+           Paragraph("Intelligence annex", S["ah1"]),
+           Paragraph(f"PERSPECTIVE: {clean(rl).upper()} &middot; {clean(edition).upper()} &middot; "
+                     f"{len(allx)} STORIES ANALYSED", S["ahs"])]
+    # 1. snapshot charts
+    techs = ["Solar", "BESS", "Wind", "Data Center", "Grid", "Hydrogen"]
+    tv = [int(allx["sectors"].apply(lambda v, t=t: t in v).sum()) for t in techs] if not allx.empty else []
+    mk = (pd.Series([c for v in allx["countries"] for c in v if c != "Global"]).value_counts().head(8)
+          if not allx.empty else pd.Series(dtype=int))
+    days = []
+    if not allx.empty:
+        end = pd.Timestamp.now(tz="UTC").normalize()
+        for d in range(6, -1, -1):
+            d0 = end - pd.Timedelta(days=d)
+            days.append((d0.strftime("%a %d"), int(((allx["published"] >= d0) & (allx["published"] < d0 + pd.Timedelta(days=1))).sum())))
+    cw = full_w / 3
+    charts = Table([[bar_chart("Stories by technology", techs, tv, cw - 8, 62 * mm),
+                     bar_chart("Top markets", list(mk.index), [int(x) for x in mk.values], cw - 8, 62 * mm, color=INKC),
+                     bar_chart("Stories per day (last 7 days)", [d[0] for d in days], [d[1] for d in days], cw - 8, 62 * mm,
+                               horizontal=False, color=colors.HexColor("#C2410C"))]], colWidths=[cw] * 3)
+    charts.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP"), ("LINEBEFORE", (1, 0), (-1, -1), .4, RULE)]))
+    out += [section_bar("MARKET SNAPSHOT", full_w), Spacer(1, 6), charts, Spacer(1, 10)]
+
+    # 2. regulatory radar
+    active = {}
+    for _, r in allx.iterrows():
+        for name, g, stg, pb in VIEWS.get(r["id"], ([], "Low"))[0]:
+            if pb:
+                a = active.setdefault(pb["id"], {"pb": pb, "n": 0, "g": g, "latest": r["published"]})
+                a["n"] += 1
+                a["latest"] = max(a["latest"], r["published"])
+    rows = [[hp("RULE / SIGNAL"), hp("ITEMS"), hp("IMPACT"), hp(f"WHAT IT MEANS FOR {clean(rl).upper()}"), hp("RECOMMENDED ACTIONS")]]
+    for k, a in sorted(active.items(), key=lambda kv: (-SEV_ORDER[kv[1]["g"]["severity"]], -kv[1]["n"])):
+        pb, g = a["pb"], a["g"]
+        rows.append([[Paragraph(clean(pb["name"]), S["tcellb"]), Paragraph(clean(pb["bodies"]) + " &middot; " + clean(pb["jurisdiction"]), S["tcells"]),
+                      Paragraph(clean(pb["what"]), S["tcells"])],
+                     Paragraph(f"{a['n']}<br/><font size='6.5' color='#555555'>latest {ed.stamp(a['latest'], '%d %b')}</font>", S["tcell"]),
+                     Paragraph(f"<b>{g['severity'].upper()}</b>", ParagraphStyle("sv", parent=S["tcell"],
+                               textColor=REDC if g["severity"] == "High" else (colors.HexColor("#B45309") if g["severity"] == "Medium" else GREY))),
+                     Paragraph(clean(g["impact"]), S["tcell"]),
+                     [Paragraph(clean(x), S["tcell"], bulletText="\u2022") for x in g["actions"] if x != "-"]])
+    out.append(section_bar(f"REGULATORY RADAR  |  {len(active)} RULES & SIGNALS IN THIS EDITION", full_w))
+    out.append(Spacer(1, 4))
+    if len(rows) > 1:
+        out.append(grid_table(rows, [full_w * .26, full_w * .07, full_w * .07, full_w * .27, full_w * .33]))
+    else:
+        out.append(Paragraph("No rule-driven items in this edition.", S["small"]))
+    out.append(Spacer(1, 10))
+
+    # 3. design-stage matrix (engineering)
+    if role == "engineering" and active:
+        rows = [[hp("RULE / SIGNAL")] + [hp(st_.upper()) for st_ in STAGES]]
+        for k, a in sorted(active.items(), key=lambda kv: -kv[1]["n"]):
+            pb = a["pb"]
+            rows.append([Paragraph(f"<b>{clean(pb['short'])}</b><br/><font size='6.5' color='#555555'>{a['n']} items</font>", S["tcell"])]
+                        + [[Paragraph(clean(x), S["tcell"], bulletText="\u2022") for x in pb["stages"].get(st_, [])] or Paragraph("&mdash;", S["tcells"])
+                           for st_ in STAGES])
+        out += [section_bar("DESIGN-STAGE ACTION MATRIX  |  10% CONCEPT TO ISSUED FOR CONSTRUCTION", full_w), Spacer(1, 4),
+                grid_table(rows, [full_w * .16] + [full_w * .168] * 5), Spacer(1, 10)]
+
+    # 4. action register: one row per unique action, with the items that triggered it
+    reg = {}
+    for _, r in allx.iterrows():
+        v, sev = VIEWS.get(r["id"], ([], "Low"))
+        if not any(x[3] for x in v) and sev == "Low":
+            continue
+        for name, g, stg, pb in v:
+            for act in g["actions"]:
+                if not act or act == "-":
+                    continue
+                key = (pb["short"] if pb else name, act)
+                e = reg.setdefault(key, {"sev": g["severity"], "n": 0, "latest": r, "stages": []})
+                e["n"] += 1
+                if r["published"] > e["latest"]["published"]:
+                    e["latest"] = r
+                if role == "engineering" and pb:
+                    e["stages"] = [st_.split()[0] for st_ in STAGES if pb["stages"].get(st_)]
+    items = sorted(reg.items(), key=lambda kv: (-SEV_ORDER[kv[1]["sev"]], -kv[1]["n"]))
+    hdr = [hp("#"), hp("ACTION"), hp("RULE / TYPE"), hp("IMPACT"), hp("TRIGGERED BY")]
+    widths = [.03, .36, .13, .07, .29]
+    if role == "engineering":
+        hdr.append(hp("STAGES"))
+        widths.append(.06)
+    hdr += [hp("OWNER"), hp("DUE")]
+    widths += [.06, .06] if role == "engineering" else [.06, .06]
+    rows = [hdr]
+    for i, ((rule_, act), e) in enumerate(items[:60], 1):
+        lr = e["latest"]
+        trig = (f'{e["n"]} item{"s" if e["n"] != 1 else ""} &middot; latest: <a href="{escape(lr["link"])}">'
+                f'{clean(lr["title"])[:90]}</a> <font size="6.5" color="#555555">({ed.stamp(lr["published"], "%d %b %H:%M")})</font>')
+        row = [Paragraph(str(i), S["tcell"]), Paragraph(f"<b>{clean(act)}</b>", S["tcell"]), Paragraph(clean(rule_), S["tcell"]),
+               Paragraph(e["sev"], S["tcell"]), Paragraph(trig, S["tcell"])]
+        if role == "engineering":
+            row.append(Paragraph(" ".join(e["stages"]) or "&mdash;", S["tcells"]))
+        row += [Paragraph("", S["tcell"]), Paragraph("", S["tcell"])]
+        rows.append(row)
+    tw = sum(widths)
+    out += [section_bar(f"ACTION REGISTER  |  {min(len(items), 60)} ACTIONS FOR {clean(rl).upper()}, HIGHEST IMPACT FIRST", full_w),
+            Spacer(1, 4)]
+    out.append(grid_table(rows, [full_w * w / tw for w in widths]) if len(rows) > 1
+               else Paragraph("No actions in this edition.", S["small"]))
+    out.append(Spacer(1, 10))
+
+    # 5. tender pipeline (complete)
+    tend = allx[allx["type"] == "RFP / Tender"] if not allx.empty else allx
+    if not tend.empty:
+        out += [section_bar(f"TENDER PIPELINE  |  ALL {len(tend)} RFPs, AUCTIONS & BIDS IN THIS EDITION", full_w), Spacer(1, 4),
+                tender_table(tend.sort_values("published", ascending=False), full_w, ed), Spacer(1, 10)]
+
+    # 6. sources & method
+    pubs = allx["publisher"].value_counts() if not allx.empty else pd.Series(dtype=int)
+    src = ", ".join(f"{clean(str(k))} ({v})" for k, v in pubs.items())
+    out += [section_bar("SOURCES & METHOD", full_w), Spacer(1, 4),
+            Paragraph(f"<b>Sources in this edition:</b> {src or 'none'}.", S["small"]),
+            Paragraph("Stories are collected automatically from trade media, regulator and tender feeds, de-duplicated, and tagged "
+                      "by technology, market, project size and bid deadline. Perspective guidance comes from Sunstripe Intel playbooks "
+                      "written from standard industry practice; statements of rules are summaries for orientation, not legal advice. "
+                      "Confirm requirements against the source order, standard or notification before acting.", S["small"])]
+    return out
 
 # ======================================================================
 # ui/style.py
@@ -2386,8 +2671,8 @@ def excel_export(frame, name):
 
 
 @st.cache_data(ttl=REFRESH_SEC, show_spinner=False, max_entries=24)
-def _report_pdf(ids: tuple, pool_key: tuple, edition: str, kicker: str, tz: str, _frame, _pool):
-    return build_newspaper(_frame, edition=edition, brand=BRAND, kicker=kicker, pool=_pool, tz=tz)
+def _report_pdf(ids: tuple, pool_key: tuple, edition: str, kicker: str, tz: str, role: str, _frame, _pool):
+    return build_newspaper(_frame, edition=edition, brand=BRAND, kicker=kicker, pool=_pool, tz=tz, role=role)
 
 
 COUNTRY_TZ = {"India": "Asia/Kolkata", "United States": "America/New_York", "United Kingdom": "Europe/London",
@@ -2426,12 +2711,13 @@ def report(frame, section):
     extra = f" · {tech}" if tech != ALL_T else ""
     edition = f"{where} · {section}{extra} · {window}"
     pool = topup_pool()
-    pdf = _report_pdf(tuple(frame["id"]), tuple(pool["id"].head(150)), edition, f"{section} report",
-                      tz_for(country), frame.head(400), pool)
+    pdf = _report_pdf(tuple(frame["id"]), tuple(pool["id"].head(150)), edition, f"{section} intelligence report",
+                      tz_for(country), viewas, frame.head(400), pool)
     slug = (country or "global").replace(" ", "_")
     report_slot.download_button("📰  Report PDF", pdf, mime="application/pdf", use_container_width=True,
                                 file_name=f"Sunstripe_Intel_{section.replace(' & ', '_').replace(' ', '_')}_{slug}_"
-                                          f"{datetime.now():%Y-%m-%d}.pdf", help="Download this view as a newspaper-style PDF")
+                                          f"{datetime.now():%Y-%m-%d}.pdf", help=f"Intelligence report for this view: executive brief, {ROLES[viewas][0]} take on every story, "
+                                     "regulatory radar, design-stage matrix, action register, tender pipeline")
 
 
 def left_panel(frame, title):
@@ -2822,6 +3108,8 @@ elif page == "Newspaper":
                            format_func=lambda e: f"{flag(country)}  {e}" if country and e.startswith(country) else e)
     period = e2.selectbox("Covering", list(PERIODS))
     per_section = e3.slider("Max stories per section", 4, 30, 15)
+    with_intel = st.toggle(f"Add {ROLES[viewas][0]} intelligence: executive brief, take on every story, regulatory radar, "
+                           "design-stage matrix, action register and tender pipeline", value=True, key="with_intel")
     paper_df = df_all[df_all["published"] >= now - pd.Timedelta(days=PERIODS[period])] if not df_all.empty else df_all
     sel = EDITIONS[edition]
     if tech != ALL_T and not paper_df.empty:
@@ -2833,8 +3121,8 @@ elif page == "Newspaper":
             paper_df = paper_df[paper_df["regions"].apply(lambda v: has_any(v, sel) or v == ["Global"])]
 
     @st.cache_data(ttl=REFRESH_SEC, show_spinner=False)
-    def make_pdf(ids: tuple, pool_key: tuple, edition: str, per: int, tz: str, _frame, _pool):
-        return build_newspaper(_frame, edition=edition, brand=BRAND, max_per_section=per, pool=_pool, tz=tz)
+    def make_pdf(ids: tuple, pool_key: tuple, edition: str, per: int, tz: str, role, _frame, _pool):
+        return build_newspaper(_frame, edition=edition, brand=BRAND, max_per_section=per, pool=_pool, tz=tz, role=role)
 
     if paper_df.empty:
         st.info("No stories for this edition and period yet.")
@@ -2854,7 +3142,8 @@ elif page == "Newspaper":
                              ignore_index=True)
             pdf = make_pdf(tuple(paper_df["id"]), tuple(pool["id"].head(150)),
                            edition + (f" · {tech}" if tech != ALL_T else ""), per_section,
-                           tz_for(sel[1] if isinstance(sel, tuple) else None, edition), paper_df, pool)
+                           tz_for(sel[1] if isinstance(sel, tuple) else None, edition),
+                           viewas if with_intel else None, paper_df, pool)
         e4.download_button("⤓  Download today's edition (PDF)", pdf, type="primary", use_container_width=True,
                            file_name=f"{BRAND}_Energy_Daily_{edition.split()[0]}_{datetime.now():%Y-%m-%d}.pdf",
                            mime="application/pdf")
