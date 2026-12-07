@@ -1,19 +1,17 @@
-"""Sunstripe Intel / GridPulse - single-file build. Needs only app.py + requirements.txt."""
+# Sunstripe Intel / GridPulse - single-file build. Needs only app.py + requirements.txt.
 
 # ======================================================================
 # core/sources.py
 # ======================================================================
-"""
-Source registry.
-
-Every source has:
-  - feeds:    direct RSS/Atom feed URLs (tried first)
-  - fallback: a Google News query used if every direct feed fails or returns nothing
-  - home:     default country used only when an article mentions no country at all
-  - focus:    sectors the outlet mostly covers (used as a weak hint for tagging)
-
-Add or edit sources here; nothing else in the code needs to change.
-"""
+# Source registry.
+# 
+# Every source has:
+#   - feeds:    direct RSS/Atom feed URLs (tried first)
+#   - fallback: a Google News query used if every direct feed fails or returns nothing
+#   - home:     default country used only when an article mentions no country at all
+#   - focus:    sectors the outlet mostly covers (used as a weak hint for tagging)
+# 
+# Add or edit sources here; nothing else in the code needs to change.
 from urllib.parse import quote_plus
 
 GN_BASE = "https://news.google.com/rss/search?q={q}&hl={hl}&gl={gl}&ceid={gl}:{lang}"
@@ -127,7 +125,7 @@ UNSUPPORTED_DIRECT = {
 # ======================================================================
 # core/classify.py
 # ======================================================================
-"""Tagging: sector, item type (RFP / regulation / deal / project / news), country, region, capacity."""
+# Tagging: sector, item type (RFP / regulation / deal / project / news), country, region, capacity.
 import re
 
 # ---------------------------------------------------------------- sectors
@@ -322,7 +320,7 @@ def enrich(item: dict, source: dict) -> dict:
 # ======================================================================
 # core/fetch.py
 # ======================================================================
-"""Concurrent feed fetching with a dependency-free RSS/Atom parser."""
+# Concurrent feed fetching with a dependency-free RSS/Atom parser.
 import hashlib
 import html
 import re
@@ -475,7 +473,7 @@ def fetch_all(sources=None, workers: int = 12):
 # ======================================================================
 # core/store.py
 # ======================================================================
-"""DataFrame building, de-duplication and the on-disk archive used for history."""
+# DataFrame building, de-duplication and the on-disk archive used for history.
 import re
 from pathlib import Path
 
@@ -557,7 +555,7 @@ def save_archive(df: pd.DataFrame) -> None:
 # ======================================================================
 # ui/style.py
 # ======================================================================
-"""Visual system: Stripe-inspired layout with a solar 'sun stripe' gradient accent."""
+# Visual system: Stripe-inspired layout with a solar 'sun stripe' gradient accent.
 
 INK = "#0A2540"
 MUTED = "#425466"
@@ -579,12 +577,36 @@ TYPE_COLORS = {
     "News": "#64748B",
 }
 
+# Change these two lines to swap typefaces (any Google Font works).
+FONT = "Plus Jakarta Sans"
+FONT_URL = "https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap"
+FONT_STACK = f"'{FONT}', 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+
+# Simple line icons used in headline graphics
+SECTOR_ICONS = {
+    "Solar": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="4.5"/><path d="M12 2v2.5M12 19.5V22M2 12h2.5M19.5 12H22M4.9 4.9l1.8 1.8M17.3 17.3l1.8 1.8M4.9 19.1l1.8-1.8M17.3 6.7l1.8-1.8"/></svg>',
+    "BESS": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="7" width="17" height="10" rx="2"/><path d="M21.5 10.5v3M11.5 9l-2.5 3.5h3.5L10 16"/></svg>',
+    "Wind": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="9" r="1.4"/><path d="M12 7.6V2.5M13.2 9.7l4.4 2.6M10.8 9.7l-4.4 2.6M12 10.5 11 22h2l-1-11.5"/></svg>',
+    "Data Center": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="3.5" y="3" width="17" height="5" rx="1.5"/><rect x="3.5" y="9.5" width="17" height="5" rx="1.5"/><rect x="3.5" y="16" width="17" height="5" rx="1.5"/><path d="M7 5.5h.01M7 12h.01M7 18.5h.01M11 5.5h6M11 12h6M11 18.5h6"/></svg>',
+    "Grid": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 4.5 13.5H12L11 22l8.5-11.5H12L13 2z"/></svg>',
+    "Hydrogen": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 3s6 6.5 6 11a6 6 0 0 1-12 0c0-4.5 6-11 6-11z"/></svg>',
+    "General": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 5h16M4 10h16M4 15h10M4 20h7"/></svg>',
+}
+
 CSS = f"""
 <style>
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap');
-html, body, [class*="css"], .stMarkdown, .stText, button, input, select, textarea {{
-  font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif !important;
+@import url('{FONT_URL}');
+html, body, .stApp, .stApp p, .stApp span, .stApp div, .stApp label, .stApp li, .stApp a, .stApp td, .stApp th,
+.stApp h1, .stApp h2, .stApp h3, .stApp h4, .stApp h5, .stApp h6, .stApp input, .stApp textarea, .stApp button,
+.stApp select, [data-baseweb] *, .stMarkdown, .stCaption, [data-testid="stSidebar"] * {{
+  font-family: {FONT_STACK} !important;
 }}
+/* keep Streamlit's icon font intact */
+[data-testid="stIconMaterial"], .material-symbols-rounded, .material-icons, span[class*="material-symbols"] {{
+  font-family: 'Material Symbols Rounded' !important;
+}}
+.stApp {{ -webkit-font-smoothing: antialiased; color: {INK}; }}
+.stApp p, .stApp li, .stApp label {{ color: {MUTED}; }}
 .stApp {{ background: #F6F9FC; }}
 #MainMenu, footer, header [data-testid="stToolbar"] {{ visibility: hidden; }}
 .block-container {{ padding-top: 1.2rem; max-width: 1400px; }}
@@ -650,13 +672,45 @@ section[data-testid="stSidebar"] .sb-brand b {{ background: linear-gradient(90de
 .stDownloadButton>button {{ background:{INDIGO}; color:#fff; border:none; }}
 .login {{ max-width:420px; margin: 8vh auto 0 auto; background:#fff; padding:32px; border-radius:16px; border:1px solid #E3E8EE;
   box-shadow: 0 30px 60px -12px rgba(50,50,93,.25); }}
+
+/* live headline ticker */
+.ticker {{ display:flex; align-items:center; background:#0A2540; border-radius:12px; overflow:hidden; margin: -6px 0 18px 0; height:42px; }}
+.ticker .tag {{ flex:0 0 auto; background: linear-gradient(90deg,#F59E0B,#EF4444); color:#fff; font-weight:800; font-size:12px;
+  letter-spacing:.08em; padding: 0 16px; height:100%; display:flex; align-items:center; gap:8px; }}
+.ticker .viewport {{ overflow:hidden; flex:1; position:relative; }}
+.ticker .track {{ display:inline-flex; gap:42px; white-space:nowrap; padding-left:42px; animation: tick 160s linear infinite; }}
+.ticker:hover .track {{ animation-play-state: paused; }}
+.ticker a {{ color:#E2E8F0 !important; text-decoration:none; font-size:13.5px; font-weight:600; display:inline-flex; align-items:center; gap:8px; }}
+.ticker a:hover {{ color:#fff !important; }}
+.ticker a i {{ width:8px; height:8px; border-radius:50%; display:inline-block; }}
+@keyframes tick {{ from {{ transform: translateX(0); }} to {{ transform: translateX(-50%); }} }}
+
+/* headline graphics */
+.headline {{ position:relative; border-radius:16px; overflow:hidden; background:#fff; border:1px solid #E3E8EE; height:100%;
+  box-shadow: 0 13px 27px -5px rgba(50,50,93,.12), 0 8px 16px -8px rgba(0,0,0,.12); }}
+.headline .art {{ position:relative; height:132px; overflow:hidden; display:flex; align-items:flex-end; padding:16px 18px; }}
+.headline .art svg.big {{ position:absolute; right:-18px; top:-18px; width:150px; height:150px; color:rgba(255,255,255,.28); }}
+.headline .art .num {{ color:#fff; font-size:34px; font-weight:800; letter-spacing:-.03em; line-height:1; }}
+.headline .art .num small {{ font-size:13px; font-weight:600; opacity:.85; margin-left:6px; letter-spacing:0; }}
+.headline .art .lab {{ position:absolute; top:14px; left:18px; color:#fff; font-size:11px; font-weight:800; letter-spacing:.1em;
+  background: rgba(255,255,255,.18); padding:4px 10px; border-radius:999px; backdrop-filter: blur(4px); }}
+.headline .body {{ padding:14px 18px 16px 18px; }}
+.headline .body a {{ color:{INK} !important; font-weight:800; font-size:17px; line-height:1.3; text-decoration:none; letter-spacing:-.01em; }}
+.headline .body a:hover {{ color:{INDIGO} !important; }}
+.headline .body .m {{ color:#8792A2; font-size:12.5px; margin-top:8px; }}
+.secicon {{ display:inline-flex; width:28px; height:28px; border-radius:8px; align-items:center; justify-content:center; margin-right:8px; vertical-align:middle; }}
+.secicon svg {{ width:17px; height:17px; }}
+
+/* chart containers */
+[data-testid="stPlotlyChart"] {{ background:#fff; border:1px solid #E3E8EE; border-radius:14px; padding:6px 6px 0 6px;
+  box-shadow: 0 1px 3px rgba(50,50,93,.06); }}
 </style>
 """
 
 # ======================================================================
 # streamlit_app.py
 # ======================================================================
-"""GridPulse - live Solar / BESS / Wind / Data Center news, RFP and market-regulation intelligence."""
+# GridPulse - live Solar / BESS / Wind / Data Center news, RFP and market-regulation intelligence.
 import html
 import sys
 import time
@@ -825,6 +879,20 @@ def hero():
 
 hero()
 
+
+def ticker(frame):
+    if frame.empty:
+        return
+    items = "".join(
+        f'<a href="{html.escape(r.link)}" target="_blank"><i style="background:{SECTOR_COLORS.get(r.sectors[0], INDIGO)}"></i>'
+        f'{html.escape(r.title)}<span style="color:#8792A2;font-weight:500">&nbsp;· {html.escape(str(r.publisher))}</span></a>'
+        for r in frame.head(25).itertuples())
+    st.markdown(f'<div class="ticker"><div class="tag"><span class="dot"></span>LATEST</div>'
+                f'<div class="viewport"><div class="track">{items}{items}</div></div></div>', unsafe_allow_html=True)
+
+
+ticker(df_all)
+
 if df_all.empty:
     st.warning("No data yet — every source is unreachable from this server. Check the **Sources** health table "
                "below; on Streamlit Cloud this normally resolves on the next refresh.")
@@ -923,12 +991,118 @@ def explode(frame, col, name):
     return frame[["id", "published", col]].explode(col).rename(columns={col: name})
 
 
+_PF = FONT_STACK.replace("'", "")
+PLOT_LAYOUT = dict(
+    font=dict(family=_PF, color=INK, size=12.5), plot_bgcolor="#fff", paper_bgcolor="#fff",
+    margin=dict(l=14, r=14, t=54, b=14), hoverlabel=dict(font=dict(family=_PF)),
+    legend=dict(orientation="h", y=-0.16, x=0, title=None),
+)
+
+
+def styled(fig, height=340, **kw):
+    fig.update_layout(**PLOT_LAYOUT)
+    fig.update_layout(title=dict(font=dict(size=15, color=INK, family=_PF), x=0.02, xanchor="left"))
+    fig.update_xaxes(showgrid=False, linecolor="#E3E8EE", title=None)
+    fig.update_yaxes(gridcolor="#F1F5F9", zeroline=False, title=None)
+    fig.update_layout(height=height, **kw)
+    return fig
+
+
+def time_bins(frame):
+    span = (frame["published"].max() - frame["published"].min()).total_seconds() / 86400
+    return "D" if span >= 4 else ("6h" if span >= 1 else "h")
+
+
+def fmt_cap(v, unit):
+    if v >= 1000:
+        return f"{v / 1000:,.1f}".removesuffix(".0"), f"G{unit}"
+    return f"{v:,.0f}", f"M{unit}"
+
+
+def pick_headlines(frame, n=3):
+    recent = frame[frame["published"] >= now - pd.Timedelta(days=3)]
+    if len(recent) < n:
+        recent = frame
+    age_days = (now - recent["published"]).dt.total_seconds() / 86400
+    size = (recent["capacity_mw"].fillna(0) + recent["capacity_mwh"].fillna(0)).clip(upper=5000) / 1000
+    score = (recent["type"].eq("RFP / Tender") * 3 + recent["type"].isin(["Policy & Regulation", "Deals & Finance"]) * 1.5
+             + size - age_days)
+    order = list(score.sort_values(ascending=False).index)
+    picked, seen = [], set()
+    for idx in order:                      # one headline per sector first
+        sec = recent.at[idx, "sectors"][0]
+        if sec not in seen:
+            picked.append(idx)
+            seen.add(sec)
+        if len(picked) == n:
+            break
+    for idx in order:
+        if len(picked) >= n:
+            break
+        if idx not in picked:
+            picked.append(idx)
+    return recent.loc[picked]
+
+
+def headline_card(r):
+    sec = r["sectors"][0]
+    color = SECTOR_COLORS.get(sec, INDIGO)
+    if r["capacity_mw"] > 0:
+        num, unit = fmt_cap(r["capacity_mw"], "W")
+    elif r["capacity_mwh"] > 0:
+        num, unit = fmt_cap(r["capacity_mwh"], "Wh")
+    else:
+        num, unit = html.escape(sec), html.escape(", ".join(r["countries"][:2]))
+    return (f'<div class="headline"><div class="art" style="background:linear-gradient(135deg,{color} 0%,'
+            f'{color}CC 45%,#0A2540 125%)">'
+            f'<span class="lab">{html.escape(r["type"].upper())}</span>'
+            f'<span class="big" style="position:absolute;right:-14px;top:-14px;width:150px;height:150px;color:rgba(255,255,255,.25)">'
+            f'{SECTOR_ICONS.get(sec, SECTOR_ICONS["General"]).replace("<svg ", "<svg width=150 height=150 ")}</span>'
+            f'<div class="num">{num}<small>{unit}</small></div></div>'
+            f'<div class="body"><a href="{html.escape(r["link"])}" target="_blank">{html.escape(r["title"])}</a>'
+            f'<div class="m">{html.escape(str(r["publisher"]))} · {ago(r["published"])} · 📍 '
+            f'{html.escape(", ".join(r["countries"][:3]))}</div></div></div>')
+
+
+def sector_icon(sec):
+    c = SECTOR_COLORS.get(sec, INDIGO)
+    return (f'<span class="secicon" style="background:{c}1A;color:{c}">'
+            f'{SECTOR_ICONS.get(sec, SECTOR_ICONS["General"])}</span>')
+
+
 # ------------------------------------------------------------------ tabs
 t_feed, t_rfp, t_reg, t_deal, t_ana, t_src = st.tabs(
     ["📰  Live Feed", "📑  RFPs & Tenders", "⚖️  Regulation", "💰  Deals & PPAs", "📊  Analytics", "🛰  Sources"])
 
 with t_feed:
     if not df.empty:
+        st.markdown('<div class="section-title">Top headlines</div>', unsafe_allow_html=True)
+        heads = pick_headlines(df)
+        for col, (_, r) in zip(st.columns(3), heads.iterrows()):
+            col.markdown(headline_card(r), unsafe_allow_html=True)
+        st.write("")
+
+        g1, g2, g3 = st.columns([1.7, 1, 1.1])
+        sx = explode(df, "sectors", "sector")
+        sx["t"] = sx["published"].dt.tz_convert(None).dt.floor(time_bins(df))
+        vol = sx.groupby(["t", "sector"]).size().reset_index(name="items")
+        fig = px.area(vol, x="t", y="items", color="sector", color_discrete_map=SECTOR_COLORS,
+                      line_shape="spline", title="Market pulse · signals over time")
+        g1.plotly_chart(styled(fig), use_container_width=True)
+        mix = sx.groupby("sector").size().reset_index(name="items")
+        fig = px.pie(mix, names="sector", values="items", hole=0.68, color="sector",
+                     color_discrete_map=SECTOR_COLORS, title="Sector share")
+        fig.update_traces(textinfo="percent", textfont_size=11, marker=dict(line=dict(color="#fff", width=2)))
+        fig.add_annotation(text=f"<b>{len(df):,}</b><br><span style='font-size:11px'>signals</span>",
+                           showarrow=False, font=dict(size=20, color=INK, family=_PF))
+        g2.plotly_chart(styled(fig, showlegend=False), use_container_width=True)
+        cx = explode(df, "countries", "country")
+        cx = cx[cx["country"] != "Global"].groupby("country").size().nlargest(8).sort_values().reset_index(name="items")
+        fig = px.bar(cx, x="items", y="country", orientation="h", title="Hottest markets", text="items",
+                     color="items", color_continuous_scale=["#C7D2FE", INDIGO, "#1A1F71"])
+        fig.update_traces(textposition="outside", cliponaxis=False, marker_line_width=0)
+        g3.plotly_chart(styled(fig, coloraxis_showscale=False), use_container_width=True)
+
         st.markdown('<div class="section-title">Today\'s brief</div>', unsafe_allow_html=True)
         cols = st.columns(4)
         for col, sec in zip(cols, CORE_SECTORS):
@@ -936,7 +1110,7 @@ with t_feed:
             links = "".join(f'<a href="{html.escape(r.link)}" target="_blank">{html.escape(r.title)}'
                             f'<br><span>{html.escape(str(r.publisher))} · {ago(r.published)}</span></a>'
                             for r in top.itertuples()) or '<span>No items in window</span>'
-            col.markdown(f'<div class="brief"><h4 style="color:{SECTOR_COLORS[sec]}">● {sec}</h4>{links}</div>',
+            col.markdown(f'<div class="brief"><h4 style="color:{SECTOR_COLORS[sec]}">{sector_icon(sec)}{sec}</h4>{links}</div>',
                          unsafe_allow_html=True)
         st.write("")
     st.markdown('<div class="section-title">All signals</div>', unsafe_allow_html=True)
@@ -956,6 +1130,24 @@ with t_rfp:
             kpi(col, f"{sec} tenders", len(sub), f"{sub['capacity_mw'].sum() / 1000:,.1f} GW · "
                 f"{sub['capacity_mwh'].sum() / 1000:,.1f} GWh", SECTOR_COLORS[sec])
         st.write("")
+        p1, p2 = st.columns([1.8, 1])
+        pipe = rfp[(rfp["capacity_mw"] > 0) | (rfp["capacity_mwh"] > 0)].copy()
+        if not pipe.empty:
+            pipe["size_mw"] = pipe[["capacity_mw", "capacity_mwh"]].max(axis=1)
+            pipe["sector"] = pipe["sectors"].str[0]
+            pipe["where"] = pipe["countries"].apply(", ".join)
+            fig = px.scatter(pipe, x="published", y="size_mw", size="size_mw", color="sector", size_max=46,
+                             color_discrete_map=SECTOR_COLORS, log_y=True, title="Tender pipeline · size vs. date",
+                             hover_name="title", hover_data={"where": True, "capacity": True, "size_mw": False,
+                                                             "published": "|%d %b %Y", "sector": False})
+            fig.update_traces(marker=dict(opacity=.8, line=dict(width=1, color="#fff")))
+            p1.plotly_chart(styled(fig, 380, yaxis_title="MW / MWh (log)"), use_container_width=True)
+            byc = explode(pipe, "countries", "country").merge(pipe[["id", "size_mw"]], on="id")
+            byc = byc.groupby("country")["size_mw"].sum().div(1000).nlargest(10).sort_values().reset_index()
+            fig = px.bar(byc, x="size_mw", y="country", orientation="h", title="Tendered GW by country",
+                         text=byc["size_mw"].map(lambda v: f"{v:,.1f}"), color_discrete_sequence=["#F59E0B"])
+            fig.update_traces(textposition="outside", cliponaxis=False)
+            p2.plotly_chart(styled(fig, 380), use_container_width=True)
         view = st.radio("View", ["Table", "Cards"], horizontal=True, label_visibility="collapsed")
         if view == "Table":
             tbl = rfp.assign(
@@ -967,8 +1159,8 @@ with t_rfp:
                 column_config={
                     "published": st.column_config.DatetimeColumn("Published", format="DD MMM YYYY HH:mm"),
                     "title": st.column_config.TextColumn("Tender / RFP", width="large"),
-                    "MW": st.column_config.NumberColumn("MW", format="%,.0f"),
-                    "MWh": st.column_config.NumberColumn("MWh", format="%,.0f"),
+                    "MW": st.column_config.NumberColumn("MW", format="%.0f"),
+                    "MWh": st.column_config.NumberColumn("MWh", format="%.0f"),
                     "deadline": st.column_config.DatetimeColumn("Bid due", format="DD MMM YYYY"),
                     "publisher": "Source",
                     "link": st.column_config.LinkColumn("Open", display_text="↗"),
@@ -994,14 +1186,13 @@ with t_ana:
     if df.empty:
         st.info("No data in the current filter window.")
     else:
-        layout = dict(font=dict(family="Inter", color=INK), plot_bgcolor="#fff", paper_bgcolor="#fff",
-                      margin=dict(l=10, r=10, t=40, b=10), legend=dict(orientation="h", y=-0.15))
+        layout = {}
         sec_x = explode(df, "sectors", "sector")
         sec_x["day"] = sec_x["published"].dt.tz_convert(None).dt.floor("D")
         daily = sec_x.groupby(["day", "sector"]).size().reset_index(name="items")
         fig = px.bar(daily, x="day", y="items", color="sector", color_discrete_map=SECTOR_COLORS,
                      title="Signal volume by sector")
-        fig.update_layout(**layout, bargap=0.15, xaxis_title=None, yaxis_title=None)
+        styled(fig, bargap=0.15, xaxis_title=None, yaxis_title=None)
         st.plotly_chart(fig, use_container_width=True)
 
         a, b = st.columns(2)
@@ -1011,19 +1202,19 @@ with t_ana:
             fig = px.choropleth(ctry, locations="country", locationmode="country names", color="items",
                                 color_continuous_scale=["#EEF2FF", "#A5B4FC", INDIGO, "#1A1F71"],
                                 title="Where the activity is")
-            fig.update_layout(**layout, geo=dict(showframe=False, showcoastlines=False, projection_type="natural earth"))
+            styled(fig, geo=dict(showframe=False, showcoastlines=False, projection_type="natural earth"))
             a.plotly_chart(fig, use_container_width=True)
             top = ctry.sort_values("items", ascending=True).tail(15)
             fig = px.bar(top, x="items", y="country", orientation="h", title="Top countries",
                          color_discrete_sequence=[INDIGO])
-            fig.update_layout(**layout, xaxis_title=None, yaxis_title=None)
+            styled(fig, xaxis_title=None, yaxis_title=None)
             b.plotly_chart(fig, use_container_width=True)
 
         c, d = st.columns(2)
         tmix = df.groupby("type").size().reset_index(name="items")
         fig = px.pie(tmix, names="type", values="items", hole=0.6, color="type", color_discrete_map=TYPE_COLORS,
                      title="Content mix")
-        fig.update_layout(**layout)
+        styled(fig)
         c.plotly_chart(fig, use_container_width=True)
         if not rfp.empty:
             rx = explode(rfp, "sectors", "sector").merge(rfp[["id", "capacity_mw", "capacity_mwh"]], on="id")
@@ -1032,13 +1223,27 @@ with t_ana:
             cap["unit"] = cap["unit"].map({"capacity_mw": "MW", "capacity_mwh": "MWh"})
             fig = px.bar(cap, x="sector", y="value", color="unit", barmode="group", title="Tendered capacity by sector",
                          color_discrete_sequence=["#F59E0B", INDIGO])
-            fig.update_layout(**layout, xaxis_title=None, yaxis_title=None)
+            styled(fig, xaxis_title=None, yaxis_title=None)
             d.plotly_chart(fig, use_container_width=True)
+
+        e, f_ = st.columns(2)
+        tm = explode(df, "countries", "country").merge(explode(df, "sectors", "sector")[["id", "sector"]], on="id")
+        tm["region"] = tm["country"].map(lambda c: REGION_OF.get(c, "Global"))
+        tm = tm.groupby(["region", "country", "sector"]).size().reset_index(name="items")
+        fig = px.treemap(tm, path=[px.Constant("World"), "region", "country", "sector"], values="items",
+                         color="sector", color_discrete_map={**SECTOR_COLORS, "(?)": "#E0E7FF"},
+                         title="Activity map · region → country → sector")
+        fig.update_traces(root_color="#F6F9FC", marker=dict(cornerradius=4))
+        e.plotly_chart(styled(fig, 460, margin=dict(l=6, r=6, t=54, b=6)), use_container_width=True)
+        hm = tm.pivot_table(index="sector", columns="region", values="items", aggfunc="sum", fill_value=0)
+        fig = px.imshow(hm, text_auto=True, aspect="auto", title="Heat map · sector × region",
+                        color_continuous_scale=["#F8FAFC", "#C7D2FE", INDIGO, "#1A1F71"])
+        f_.plotly_chart(styled(fig, 460, coloraxis_showscale=False), use_container_width=True)
 
         src = df.groupby("publisher").size().reset_index(name="items").sort_values("items").tail(20)
         fig = px.bar(src, x="items", y="publisher", orientation="h", title="Top publishers in view",
                      color_discrete_sequence=["#06B6D4"])
-        fig.update_layout(**layout, xaxis_title=None, yaxis_title=None, height=520)
+        styled(fig, xaxis_title=None, yaxis_title=None, height=520)
         st.plotly_chart(fig, use_container_width=True)
 
 with t_src:
