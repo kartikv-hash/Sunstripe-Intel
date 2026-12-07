@@ -4,13 +4,13 @@
 # core/sources.py
 # ======================================================================
 # Source registry.
-# 
+#
 # Every source has:
 #   - feeds:    direct RSS/Atom feed URLs (tried first)
 #   - fallback: a Google News query used if every direct feed fails or returns nothing
 #   - home:     default country used only when an article mentions no country at all
 #   - focus:    sectors the outlet mostly covers (used as a weak hint for tagging)
-# 
+#
 # Add or edit sources here; nothing else in the code needs to change.
 from urllib.parse import quote_plus
 
@@ -234,6 +234,23 @@ _ALIAS_RE = {
 _US_UPPER = re.compile(r"\bU\.?S\.?\b(?!\$)")
 _UK_UPPER = re.compile(r"\bUK\b")
 REGION_OF = {c: r for c, (r, _) in COUNTRIES.items()}
+ISO2 = {
+    "United States": "US", "Canada": "CA", "Mexico": "MX", "Brazil": "BR", "Chile": "CL", "Argentina": "AR",
+    "Colombia": "CO", "Peru": "PE", "United Kingdom": "GB", "Ireland": "IE", "Germany": "DE", "France": "FR",
+    "Spain": "ES", "Portugal": "PT", "Italy": "IT", "Netherlands": "NL", "Belgium": "BE", "Poland": "PL",
+    "Denmark": "DK", "Sweden": "SE", "Norway": "NO", "Finland": "FI", "Greece": "GR", "Romania": "RO",
+    "Bulgaria": "BG", "Hungary": "HU", "Austria": "AT", "Switzerland": "CH", "Ukraine": "UA", "Turkey": "TR",
+    "India": "IN", "Pakistan": "PK", "Bangladesh": "BD", "Sri Lanka": "LK", "China": "CN", "Japan": "JP",
+    "South Korea": "KR", "Taiwan": "TW", "Philippines": "PH", "Vietnam": "VN", "Indonesia": "ID", "Malaysia": "MY",
+    "Singapore": "SG", "Thailand": "TH", "Australia": "AU", "New Zealand": "NZ", "Saudi Arabia": "SA",
+    "United Arab Emirates": "AE", "Oman": "OM", "Qatar": "QA", "Israel": "IL", "Jordan": "JO", "Egypt": "EG",
+    "Morocco": "MA", "South Africa": "ZA", "Nigeria": "NG", "Kenya": "KE", "Uzbekistan": "UZ", "Kazakhstan": "KZ",
+}
+
+
+def flag(country: str) -> str:
+    code = ISO2.get(country)
+    return "".join(chr(0x1F1E6 + ord(ch) - 65) for ch in code) if code else "🌐"
 
 # ---------------------------------------------------------------- capacity
 CAP_RE = re.compile(r"(\d{1,3}(?:[,\.]\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)\s?(GWh|MWh|kWh|GW|MW|kW)\b", re.I)
@@ -557,21 +574,29 @@ def save_archive(df: pd.DataFrame) -> None:
 # ======================================================================
 # core/newspaper.py
 # ======================================================================
-# Broadsheet-style PDF newspaper of the latest energy news (salmon paper, serif headlines, column layout).
+# Broadsheet-style PDF newspaper of the latest energy news.
+#
+# Layout rules
+#   * Front page: masthead, numbers strip, lead story and a Tender Watch table sized to its content,
+#     then five news columns.
+#   * Every story opens with a dateline: the date and hour it was published, in the edition's time zone.
+#   * Pages are always full: once the edition's own stories are placed, the remaining space on the last
+#     page is filled with the next most recent stories ("More from the wire") from a top-up pool.
 import io
 import re
 from datetime import datetime, timezone
 from xml.sax.saxutils import escape
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 from reportlab.lib import colors
-from reportlab.lib.enums import TA_CENTER, TA_JUSTIFY, TA_LEFT
+from reportlab.lib.enums import TA_JUSTIFY
 from reportlab.lib.pagesizes import A3
 from reportlab.lib.styles import ParagraphStyle
 from reportlab.lib.units import mm
+from reportlab.platypus import (BaseDocTemplate, Flowable, Frame, FrameBreak, KeepTogether, NextPageTemplate,
+                                PageTemplate, Paragraph, Spacer, Table, TableStyle)
 from reportlab.platypus.flowables import HRFlowable
-from reportlab.platypus import (BaseDocTemplate, Frame, FrameBreak, KeepInFrame, KeepTogether,
-                                NextPageTemplate, PageTemplate, Paragraph, Spacer, Table, TableStyle)
 
 PAPER = colors.HexColor("#FCE9DC")
 INKC = colors.HexColor("#111111")
@@ -583,10 +608,12 @@ W, H = A3
 M = 14 * mm
 NCOLS = 5
 GUTTER = 6 * mm
+COL_W = (W - 2 * M - (NCOLS - 1) * GUTTER) / NCOLS
 MAST_H = 78 * mm
-LEAD_H = 54 * mm
+FOOT = 8 * mm
 
 SECTIONS = [
+    ("RFP / Tender", "TENDERS & RFPs"),
     ("Solar", "SOLAR"),
     ("BESS", "ENERGY STORAGE"),
     ("Wind", "WIND"),
@@ -595,6 +622,8 @@ SECTIONS = [
     ("Deals & Finance", "DEALS, PPAs & FINANCE"),
     ("Grid", "GRID & MARKETS"),
 ]
+TZ_LABEL = {"UTC": "UTC", "Asia/Kolkata": "IST", "America/New_York": "ET", "Europe/London": "UK",
+            "Australia/Sydney": "AEST", "Asia/Dubai": "GST"}
 
 # ---------------------------------------------------------------- text helpers
 _REPL = {"₹": "Rs ", "→": "->", "←": "<-", " ": " ", " ": " ", " ": " ", "‑": "-"}
@@ -622,21 +651,24 @@ def cap_text(r) -> str:
 
 # ---------------------------------------------------------------- styles
 S = {
-    "lead": ParagraphStyle("lead", fontName="Times-Bold", fontSize=40, leading=42, textColor=INKC, spaceAfter=6),
-    "deck": ParagraphStyle("deck", fontName="Times-Italic", fontSize=15, leading=19, textColor=colors.HexColor("#333333"), spaceAfter=6),
-    "by": ParagraphStyle("by", fontName="Helvetica-Bold", fontSize=8, leading=10, textColor=REDC, spaceAfter=6),
+    "lead": ParagraphStyle("lead", fontName="Times-Bold", fontSize=38, leading=40, textColor=INKC, spaceAfter=6),
+    "deck": ParagraphStyle("deck", fontName="Times-Italic", fontSize=14, leading=18, textColor=colors.HexColor("#333333"), spaceAfter=5),
+    "by": ParagraphStyle("by", fontName="Helvetica-Bold", fontSize=8, leading=10, textColor=REDC, spaceAfter=4),
+    "date": ParagraphStyle("date", fontName="Helvetica-Bold", fontSize=7, leading=8.6, textColor=REDC, spaceAfter=1.5),
     "body": ParagraphStyle("body", fontName="Times-Roman", fontSize=9.2, leading=11.6, alignment=TA_JUSTIFY, textColor=INKC, spaceAfter=3),
     "h1": ParagraphStyle("h1", fontName="Times-Bold", fontSize=17, leading=19, textColor=INKC, spaceAfter=3),
     "h2": ParagraphStyle("h2", fontName="Times-Bold", fontSize=12.5, leading=14.5, textColor=INKC, spaceAfter=2),
-    "meta": ParagraphStyle("meta", fontName="Helvetica", fontSize=6.8, leading=8.5, textColor=GREY, spaceAfter=2),
+    "h3": ParagraphStyle("h3", fontName="Times-Bold", fontSize=10.5, leading=12.4, textColor=INKC, spaceAfter=1.5),
+    "meta": ParagraphStyle("meta", fontName="Helvetica", fontSize=6.6, leading=8.2, textColor=GREY, spaceAfter=2),
     "sect": ParagraphStyle("sect", fontName="Helvetica-Bold", fontSize=9, leading=11, textColor=colors.white),
     "cell": ParagraphStyle("cell", fontName="Times-Roman", fontSize=9, leading=11, textColor=INKC),
+    "cellr": ParagraphStyle("cellr", fontName="Helvetica-Bold", fontSize=7, leading=8.6, textColor=REDC),
     "cellb": ParagraphStyle("cellb", fontName="Helvetica-Bold", fontSize=7.2, leading=8.5, textColor=INKC),
-    "more": ParagraphStyle("more", fontName="Helvetica-Bold", fontSize=6.8, leading=9, textColor=REDC, spaceAfter=8),
+    "more": ParagraphStyle("more", fontName="Helvetica-Bold", fontSize=6.6, leading=9, textColor=REDC, spaceAfter=6),
 }
 
 
-def section_bar(title: str, width: float):
+def section_bar(title: str, width: float = COL_W):
     t = Table([[Paragraph(title, S["sect"])]], colWidths=[width])
     t.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, -1), REDC), ("LEFTPADDING", (0, 0), (-1, -1), 5),
                            ("TOPPADDING", (0, 0), (-1, -1), 3), ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
@@ -648,32 +680,50 @@ def rule(width=0.6, color=INKC, space=4):
     return HRFlowable(width="100%", thickness=width, color=color, spaceBefore=space, spaceAfter=space)
 
 
-def story_block(r, big=False):
-    meta = f"{clean(str(r['publisher'])).upper()} &middot; {r['published']:%d %b, %H:%M} UTC"
-    where = ", ".join(r["countries"][:2])
-    if where and where != "Global":
-        meta = f"{clean(where).upper()} &middot; " + meta
-    cap = cap_text(r)
-    out = [Paragraph(f'<a href="{escape(r["link"])}">{clean(r["title"])}</a>', S["h1" if big else "h2"]),
+class Edition:
+    """Per-build settings shared by the helpers (time zone)."""
+
+    def __init__(self, tz: str):
+        self.tz = ZoneInfo(tz)
+        self.tzl = TZ_LABEL.get(tz, tz)
+
+    def stamp(self, ts, fmt="%a %d %b %Y · %H:%M"):
+        if pd.isna(ts):
+            return ""
+        return f"{pd.Timestamp(ts).tz_convert(self.tz):{fmt}} {self.tzl}".upper().replace("·", "&middot;")
+
+
+def story_block(r, ed: Edition, size="h2", with_summary=True):
+    place = ", ".join(c for c in r["countries"][:2] if c != "Global")
+    meta = clean(str(r["publisher"])).upper() + (f" &middot; {clean(place).upper()}" if place else "")
+    out = [Paragraph(ed.stamp(r["published"]), S["date"]),
+           Paragraph(f'<a href="{escape(r["link"])}">{clean(r["title"])}</a>', S[size]),
            Paragraph(meta, S["meta"])]
     summ = clean(r.get("summary", ""))
-    if summ and summ.lower()[:40] != clean(r["title"]).lower()[:40]:
+    if with_summary and summ and summ.lower()[:40] != clean(r["title"]).lower()[:40]:
         out.append(Paragraph(summ, S["body"]))
+    cap = cap_text(r)
+    extra = []
     if cap:
-        out.append(Paragraph(f"<b>Capacity:</b> {cap}", S["body"]))
+        extra.append(f"<b>Capacity:</b> {cap}")
+    if pd.notna(r.get("deadline")):
+        extra.append(f"<b>Bid due:</b> {pd.Timestamp(r['deadline']):%d %b %Y}")
+    if extra:
+        out.append(Paragraph(" &nbsp;|&nbsp; ".join(extra), S["body"]))
     out.append(Paragraph(f'<a href="{escape(r["link"])}">READ MORE &raquo;</a>', S["more"]))
     return out
 
 
-def tender_table(rfp: pd.DataFrame, width: float, limit: int = 14):
-    rows = [[Paragraph("<b>TENDER / RFP</b>", S["cellb"]), Paragraph("<b>MARKET</b>", S["cellb"]),
-             Paragraph("<b>SIZE</b>", S["cellb"]), Paragraph("<b>DUE</b>", S["cellb"])]]
-    for _, r in rfp.head(limit).iterrows():
-        due = r["deadline"].strftime("%d %b") if pd.notna(r.get("deadline")) else "TBD"
-        rows.append([Paragraph(f'<a href="{escape(r["link"])}">{clean(r["title"])[:140]}</a>', S["cell"]),
+def tender_table(rfp: pd.DataFrame, width: float, ed: Edition):
+    hdr = ["PUBLISHED", "TENDER / RFP", "MARKET", "SIZE", "BID DUE"]
+    rows = [[Paragraph(f"<b>{h}</b>", S["cellb"]) for h in hdr]]
+    for _, r in rfp.iterrows():
+        due = pd.Timestamp(r["deadline"]).strftime("%d %b %Y") if pd.notna(r.get("deadline")) else "TBD"
+        rows.append([Paragraph(ed.stamp(r["published"], "%d %b · %H:%M"), S["cellr"]),
+                     Paragraph(f'<a href="{escape(r["link"])}">{clean(r["title"])[:160]}</a>', S["cell"]),
                      Paragraph(clean(", ".join(r["countries"][:2])), S["cell"]),
                      Paragraph(cap_text(r) or "-", S["cell"]), Paragraph(due, S["cell"])])
-    t = Table(rows, colWidths=[width * .58, width * .18, width * .14, width * .10], repeatRows=1)
+    t = Table(rows, colWidths=[width * .13, width * .53, width * .13, width * .12, width * .09], repeatRows=1)
     t.setStyle(TableStyle([
         ("LINEABOVE", (0, 0), (-1, 0), 1.5, INKC), ("LINEBELOW", (0, 0), (-1, 0), .8, INKC),
         ("LINEBELOW", (0, 1), (-1, -1), .3, RULE), ("VALIGN", (0, 0), (-1, -1), "TOP"),
@@ -683,20 +733,15 @@ def tender_table(rfp: pd.DataFrame, width: float, limit: int = 14):
     return t
 
 
-# ---------------------------------------------------------------- story assignment
-def assign_sections(df: pd.DataFrame):
-    """Each story appears once: tenders -> Tender Watch, then type sections, then first core sector."""
-    buckets = {k: [] for k, _ in SECTIONS}
-    tenders = []
-    for _, r in df.iterrows():
-        if r["type"] == "RFP / Tender":
-            tenders.append(r)
-        elif r["type"] in ("Policy & Regulation", "Deals & Finance"):
-            buckets[r["type"]].append(r)
-        else:
-            sec = next((s for s in ["Solar", "BESS", "Wind", "Data Center", "Grid"] if s in r["sectors"]), "Grid")
-            buckets[sec].append(r)
-    return buckets, pd.DataFrame(tenders)
+def height_of(flowables, width):
+    return sum(f.wrap(width, 10_000)[1] + f.getSpaceBefore() + f.getSpaceAfter() for f in flowables)
+
+
+# ---------------------------------------------------------------- story selection
+def bucket_of(r) -> str:
+    if r["type"] in ("RFP / Tender", "Policy & Regulation", "Deals & Finance"):
+        return r["type"]
+    return next((s for s in ["Solar", "BESS", "Wind", "Data Center", "Grid"] if s in r["sectors"]), "Grid")
 
 
 def pick_lead(df: pd.DataFrame):
@@ -709,72 +754,176 @@ def pick_lead(df: pd.DataFrame):
     return df.loc[score.idxmax()]
 
 
+class _EndMarker(Flowable):
+    """Zero-size flowable placed last; the doc template records where it landed."""
+
+    def wrap(self, *_):
+        return 0, 0
+
+    def draw(self):
+        pass
+
+
+class _Doc(BaseDocTemplate):
+    end_state = None
+
+    def afterFlowable(self, flowable):
+        if isinstance(flowable, _EndMarker):
+            f = self.frame
+            self.end_state = (self.page, f.id, f._y - f._y1)
+
+
 # ---------------------------------------------------------------- build
 def build_newspaper(df: pd.DataFrame, edition: str = "Global Edition", brand: str = "Sunstripe",
-                    max_per_section: int = 9) -> bytes:
+                    kicker: str = "THE ENERGY DAILY", max_per_section: int = 1000, pool: pd.DataFrame = None,
+                    tz: str = "UTC", tender_rows: int = 10) -> bytes:
+    """df: the edition's stories. pool: extra recent stories used only to fill leftover space on the last page."""
     df = df.sort_values("published", ascending=False).drop_duplicates("id")
-    today = datetime.now(timezone.utc)
-    buf = io.BytesIO()
-    col_w = (W - 2 * M - (NCOLS - 1) * GUTTER) / NCOLS
-    body_top = H - M - MAST_H - LEAD_H
+    ed = Edition(tz)
+    if pool is None or pool.empty:
+        pool = pd.DataFrame()
+    else:
+        pool = pool[~pool["id"].isin(df["id"])].drop_duplicates("id")
+        if "_global" not in pool:
+            pool = pool.assign(_global=False)
+        # same-market stories first (newest first), then the global wire
+        pool = pool.sort_values(["_global", "published"], ascending=[True, False])
 
-    rfp = df[df["type"] == "RFP / Tender"]
+    # overflow beyond the per-section cap tops up the page first, then the external pool
+    kept, spill = [], []
+    counts = {}
+    for _, r in df.iterrows():
+        b = bucket_of(r)
+        counts[b] = counts.get(b, 0) + 1
+        (kept if counts[b] <= max_per_section else spill).append(r)
+    main = pd.DataFrame(kept)
+    filler = pd.concat([pd.DataFrame(spill), pool], ignore_index=True) if spill or not pool.empty else pd.DataFrame()
+
+    def render(n_fill: int):
+        buf = io.BytesIO()
+        pdf = _render(main, filler.head(n_fill) if n_fill else pd.DataFrame(), buf, ed, edition, brand, kicker,
+                      tender_rows)
+        return pdf, buf.getvalue()
+
+    doc, data = render(0)
+    if filler.empty or doc.end_state is None:
+        return data
+    pages0 = doc.end_state[0]
+    # largest number of filler stories that still fits on the same number of pages (binary search)
+    lo, hi, best = 1, min(len(filler), 120), data
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        d, b = render(mid)
+        if d.end_state and d.end_state[0] == pages0:
+            best, lo = b, mid + 1
+        else:
+            hi = mid - 1
+    return best
+
+
+def _render(df, filler, buf, ed, edition, brand, kicker, tender_rows):
+    today = datetime.now(timezone.utc).astimezone(ed.tz)
+    rfp = df[df["type"] == "RFP / Tender"] if not df.empty else df
     stats = [
-        ("STORIES", f"{len(df):,}"),
+        ("STORIES", f"{len(df) + len(filler):,}"),
         ("RFPs & TENDERS", f"{len(rfp):,}"),
-        ("TENDERED", f"{rfp['capacity_mw'].sum() / 1000:,.1f} GW"),
-        ("STORAGE", f"{rfp['capacity_mwh'].sum() / 1000:,.1f} GWh"),
-        ("POLICY MOVES", f"{int((df['type'] == 'Policy & Regulation').sum())}"),
-        ("MARKETS", f"{len({c for v in df['countries'] for c in v if c != 'Global'})}"),
+        ("TENDERED", f"{rfp['capacity_mw'].sum() / 1000:,.1f} GW" if not rfp.empty else "0 GW"),
+        ("STORAGE", f"{rfp['capacity_mwh'].sum() / 1000:,.1f} GWh" if not rfp.empty else "0 GWh"),
+        ("POLICY MOVES", f"{int((df['type'] == 'Policy & Regulation').sum()) if not df.empty else 0}"),
+        ("MARKETS", f"{len({c for v in df['countries'] for c in v if c != 'Global'}) if not df.empty else 0}"),
     ]
-    sector_counts = {lab: sum(1 for v in df["sectors"] if key in v) for key, lab in
+    if stats[-1][1] in ("0", "1") and not df.empty:      # single-country edition: show source breadth instead
+        stats[-1] = ("SOURCES", f"{df['publisher'].nunique()}")
+    sector_counts = {lab: (sum(1 for v in df["sectors"] if key in v) if not df.empty else 0) for key, lab in
                      [("Solar", "Solar"), ("BESS", "Storage"), ("Wind", "Wind"), ("Data Center", "Data centres")]}
+    latest = df["published"].max() if not df.empty else None
+
+    # ---- front-page top block: lead story + tender table, sized to content
+    full_w = W - 2 * M
+    lead = pick_lead(df)
+    top = []
+    rest = df
+    if lead is not None:
+        rest = df[df["id"] != lead["id"]]
+        top.append(Paragraph(f"LEAD STORY &middot; {ed.stamp(lead['published'])}", S["by"]))
+        top.append(Paragraph(f'<a href="{escape(lead["link"])}">{clean(lead["title"])}</a>', S["lead"]))
+        if clean(lead.get("summary", "")):
+            top.append(Paragraph(clean(lead["summary"]), S["deck"]))
+        cap = cap_text(lead)
+        top.append(Paragraph(f"{clean(str(lead['publisher'])).upper()} &middot; "
+                             f"{clean(', '.join(lead['countries'][:3])).upper()}{' &middot; ' + cap if cap else ''}", S["by"]))
+    tenders = rest[rest["type"] == "RFP / Tender"].head(tender_rows) if not rest.empty else rest
+    if not tenders.empty:
+        rest = rest[~rest["id"].isin(tenders["id"])]
+        top += [Spacer(1, 4), section_bar(f"TENDER WATCH  |  {len(tenders)} LATEST RFPs, AUCTIONS & BIDS", full_w), Spacer(1, 3),
+                tender_table(tenders, full_w, ed)]
+    body_top_limit = H - M - MAST_H
+    top_h = min(height_of(top, full_w) + 12, body_top_limit - 120 * mm)
+    body_top = body_top_limit - top_h
 
     def paper_bg(c):
         c.setFillColor(PAPER)
         c.rect(0, 0, W, H, stroke=0, fill=1)
 
+    def col_rules(c, ytop):
+        c.setStrokeColor(RULE)
+        c.setLineWidth(.4)
+        for i in range(1, NCOLS):
+            x = M + i * COL_W + (i - .5) * GUTTER
+            c.line(x, M + FOOT, x, ytop - 2 * mm)
+
+    def footer(c, doc):
+        c.setStrokeColor(INKC)
+        c.setLineWidth(.6)
+        c.line(M, M + 5 * mm, W - M, M + 5 * mm)
+        c.setFont("Helvetica", 7)
+        c.setFillColor(GREY)
+        c.drawString(M, M + 1.5 * mm, f"{brand} {kicker.title()}  |  Compiled automatically from public sources; "
+                                      f"times shown in {ed.tzl}; headlines link to the original publishers.")
+        c.drawRightString(W - M, M + 1.5 * mm, f"PAGE {doc.page}")
+
     def front(c, doc):
         c.saveState()
         paper_bg(c)
-        top = H - M
-        # ears
+        topy = H - M
         c.setStrokeColor(INKC)
         c.setLineWidth(.8)
-        c.rect(M, top - 34 * mm, 58 * mm, 30 * mm, stroke=1, fill=0)
+        c.rect(M, topy - 34 * mm, 58 * mm, 30 * mm, stroke=1, fill=0)
         c.setFont("Helvetica-Bold", 8)
         c.setFillColor(REDC)
-        c.drawString(M + 4 * mm, top - 9 * mm, "TODAY'S SIGNALS")
+        c.drawString(M + 4 * mm, topy - 9 * mm, "IN THIS EDITION")
         c.setFillColor(INKC)
         c.setFont("Times-Roman", 9)
         for i, (k, v) in enumerate(sector_counts.items()):
-            c.drawString(M + 4 * mm, top - (14 + i * 4.6) * mm, f"{k}")
-            c.drawRightString(M + 54 * mm, top - (14 + i * 4.6) * mm, f"{v} stories")
-        c.rect(W - M - 58 * mm, top - 34 * mm, 58 * mm, 30 * mm, stroke=1, fill=0)
+            c.drawString(M + 4 * mm, topy - (14 + i * 4.6) * mm, k)
+            c.drawRightString(M + 54 * mm, topy - (14 + i * 4.6) * mm, f"{v} stories")
+        c.rect(W - M - 58 * mm, topy - 34 * mm, 58 * mm, 30 * mm, stroke=1, fill=0)
         c.setFont("Helvetica-Bold", 8)
         c.setFillColor(REDC)
-        c.drawString(W - M - 54 * mm, top - 9 * mm, "INSIDE")
+        c.drawString(W - M - 54 * mm, topy - 9 * mm, "NEWS UP TO")
         c.setFillColor(INKC)
-        c.setFont("Times-Roman", 9)
-        for i, line in enumerate(["Tender Watch", "Policy & Regulation", "Deals, PPAs & Finance", "Data centres & large loads"]):
-            c.drawString(W - M - 54 * mm, top - (14 + i * 4.6) * mm, f"> {line}")
-        # nameplate
+        c.setFont("Times-Bold", 15)
+        if latest is not None:
+            lt = pd.Timestamp(latest).tz_convert(ed.tz)
+            c.drawString(W - M - 54 * mm, topy - 17 * mm, f"{lt:%H:%M} {ed.tzl}")
+            c.setFont("Times-Roman", 10)
+            c.drawString(W - M - 54 * mm, topy - 23 * mm, f"{lt:%A, %d %B %Y}")
+        c.setFont("Times-Roman", 8)
+        c.drawString(W - M - 54 * mm, topy - 29.5 * mm, f"Printed {today:%d %b %Y, %H:%M} {ed.tzl}")
         c.setFont("Times-Bold", 74)
-        c.drawCentredString(W / 2, top - 24 * mm, brand)
+        c.drawCentredString(W / 2, topy - 24 * mm, brand)
         c.setFont("Helvetica-Bold", 11)
-        c.drawCentredString(W / 2, top - 32 * mm, "T H E   E N E R G Y   D A I L Y")
-        # dateline
-        y = top - 41 * mm
+        c.drawCentredString(W / 2, topy - 32 * mm, "   ".join(" ".join(w) for w in kicker.upper().split()))
+        y = topy - 41 * mm
         c.setLineWidth(2.2)
         c.line(M, y, W - M, y)
         c.setLineWidth(.6)
         c.line(M, y - 1.6 * mm, W - M, y - 1.6 * mm)
         c.setFont("Helvetica-Bold", 8)
         c.drawString(M, y - 6 * mm, f"VOL. 1  |  {today:%A, %d %B %Y}".upper())
-        c.drawCentredString(W / 2, y - 6 * mm, edition.upper())
+        c.drawCentredString(W / 2, y - 6 * mm, clean(edition).replace("&amp;", "&").upper()[:90])
         c.drawRightString(W - M, y - 6 * mm, "SOLAR  |  STORAGE  |  WIND  |  DATA CENTRES")
         c.line(M, y - 8.5 * mm, W - M, y - 8.5 * mm)
-        # numbers strip
         sy = y - 24 * mm
         cw = (W - 2 * M) / len(stats)
         for i, (k, v) in enumerate(stats):
@@ -791,8 +940,9 @@ def build_newspaper(df: pd.DataFrame, edition: str = "Global Edition", brand: st
         c.setStrokeColor(INKC)
         c.setLineWidth(1.2)
         c.line(M, sy - 2 * mm, W - M, sy - 2 * mm)
-        _column_rules(c, body_top, skip=(1,))
-        _footer(c, doc)
+        c.line(M, body_top - 1 * mm, W - M, body_top - 1 * mm)
+        col_rules(c, body_top - 2 * mm)
+        footer(c, doc)
         c.restoreState()
 
     def inner(c, doc):
@@ -802,82 +952,51 @@ def build_newspaper(df: pd.DataFrame, edition: str = "Global Edition", brand: st
         c.setFont("Times-Bold", 16)
         c.drawString(M, H - M - 5 * mm, brand)
         c.setFont("Helvetica-Bold", 7.5)
-        c.drawCentredString(W / 2, H - M - 4.5 * mm, "THE ENERGY DAILY")
+        c.drawCentredString(W / 2, H - M - 4.5 * mm, f"{kicker.upper()}  |  {clean(edition).replace('&amp;', '&').upper()[:70]}")
         c.drawRightString(W - M, H - M - 4.5 * mm, f"{today:%A, %d %B %Y}".upper())
         c.setLineWidth(2)
         c.line(M, H - M - 8 * mm, W - M, H - M - 8 * mm)
-        _column_rules(c, H - M - 12 * mm)
-        _footer(c, doc)
+        col_rules(c, H - M - 12 * mm)
+        footer(c, doc)
         c.restoreState()
 
-    def _column_rules(c, ytop, skip=()):
-        c.setStrokeColor(RULE)
-        c.setLineWidth(.4)
-        for i in range(1, NCOLS):
-            if i in skip:
-                continue
-            x = M + i * col_w + (i - .5) * GUTTER
-            c.line(x, M + 8 * mm, x, ytop - 2 * mm)
-
-    def _footer(c, doc):
-        c.setStrokeColor(INKC)
-        c.setLineWidth(.6)
-        c.line(M, M + 5 * mm, W - M, M + 5 * mm)
-        c.setFont("Helvetica", 7)
-        c.setFillColor(GREY)
-        c.drawString(M, M + 1.5 * mm, f"{brand} Energy Daily  |  Compiled automatically from public sources; "
-                                      "headlines link to the original publishers.")
-        c.drawRightString(W - M, M + 1.5 * mm, f"PAGE {doc.page}")
-
-    lead_frame = Frame(M, body_top, W - 2 * M, LEAD_H, id="lead", leftPadding=0, rightPadding=0, topPadding=4, bottomPadding=4)
-    tw = 2 * col_w + GUTTER
-    tender_frame = Frame(M, M + 8 * mm, tw, body_top - M - 10 * mm, id="tw", leftPadding=0, rightPadding=0,
-                         topPadding=6, bottomPadding=0)
-    front_cols = [tender_frame] + [Frame(M + i * (col_w + GUTTER), M + 8 * mm, col_w, body_top - M - 10 * mm, id=f"f{i}",
-                                         leftPadding=0, rightPadding=0, topPadding=6, bottomPadding=0) for i in range(2, NCOLS)]
-    inner_cols = [Frame(M + i * (col_w + GUTTER), M + 8 * mm, col_w, H - 2 * M - 20 * mm, id=f"i{i}",
+    top_frame = Frame(M, body_top, full_w, top_h, id="top", leftPadding=0, rightPadding=0, topPadding=2, bottomPadding=2)
+    front_cols = [Frame(M + i * (COL_W + GUTTER), M + FOOT, COL_W, body_top - M - FOOT - 3 * mm, id=f"f{i}",
+                        leftPadding=0, rightPadding=0, topPadding=4, bottomPadding=0) for i in range(NCOLS)]
+    inner_cols = [Frame(M + i * (COL_W + GUTTER), M + FOOT, COL_W, H - 2 * M - FOOT - 12 * mm, id=f"i{i}",
                         leftPadding=0, rightPadding=0, topPadding=6, bottomPadding=0) for i in range(NCOLS)]
-
-    doc = BaseDocTemplate(buf, pagesize=A3, leftMargin=M, rightMargin=M, topMargin=M, bottomMargin=M,
-                          title=f"{brand} Energy Daily - {today:%d %b %Y}", author=brand)
-    doc.addPageTemplates([PageTemplate("front", [lead_frame] + front_cols, onPage=front),
+    doc = _Doc(buf, pagesize=A3, leftMargin=M, rightMargin=M, topMargin=M, bottomMargin=M,
+               title=f"{brand} {kicker.title()} - {today:%d %b %Y}", author=brand)
+    doc.addPageTemplates([PageTemplate("front", [top_frame] + front_cols, onPage=front),
                           PageTemplate("inner", inner_cols, onPage=inner)])
 
-    flow = []
-    lead = pick_lead(df)
-    if lead is not None:
-        df = df[df["id"] != lead["id"]]
-        lead_parts = [Paragraph(f'<a href="{escape(lead["link"])}">{clean(lead["title"])}</a>', S["lead"])]
-        if clean(lead.get("summary", "")):
-            lead_parts.append(Paragraph(clean(lead["summary"]), S["deck"]))
-        cap = cap_text(lead)
-        lead_parts.append(Paragraph(
-            f"{clean(str(lead['publisher'])).upper()} &middot; {clean(', '.join(lead['countries'][:3])).upper()}"
-            f"{' &middot; ' + cap if cap else ''} &middot; {lead['published']:%d %b %Y, %H:%M} UTC", S["by"]))
-        flow.append(KeepInFrame(W - 2 * M, LEAD_H - 8, lead_parts, mode="shrink"))
-    flow += [FrameBreak(), NextPageTemplate("inner")]
-
-    buckets, tenders = assign_sections(df)
-    tender_box = [section_bar("TENDER WATCH  |  LATEST RFPs, AUCTIONS & BIDS", tw), Spacer(1, 4)]
-    if not tenders.empty:
-        tender_box.append(tender_table(tenders, tw, limit=40))
-    else:
-        tender_box.append(Paragraph("No new tenders in this edition's window.", S["body"]))
-    flow += [KeepInFrame(tw, body_top - M - 18 * mm, tender_box, mode="truncate"), FrameBreak()]
+    flow = list(top) + [FrameBreak(), NextPageTemplate("inner")]
+    buckets = {k: [] for k, _ in SECTIONS}
+    for _, r in rest.iterrows():
+        buckets[bucket_of(r)].append(r)
     for key, title in SECTIONS:
-        rows = buckets.get(key, [])[:max_per_section]
-        if not rows:
-            continue
-        for i, r in enumerate(rows):
-            block = story_block(r, big=(i == 0)) + [rule(.3, RULE, 2)]
-            if i == 0:   # never leave a section header alone at the bottom of a column
-                block = [section_bar(title, col_w), Spacer(1, 5)] + block
+        for i, r in enumerate(buckets[key]):
+            block = story_block(r, ed, "h1" if i == 0 else "h2") + [rule(.3, RULE, 2)]
+            if i == 0:
+                block = [section_bar(title), Spacer(1, 5)] + block
             flow.append(KeepTogether(block))
-        flow.append(Spacer(1, 6))
-    if len(flow) <= 3:
+        if buckets[key]:
+            flow.append(Spacer(1, 6))
+    if not filler.empty:
+        if "_global" not in filler:
+            filler = filler.assign(_global=False)
+        filler = filler.assign(_global=filler["_global"].fillna(False).astype(bool))
+        for title, part in [("MORE FROM THE WIRE", filler[~filler["_global"]]), ("GLOBAL WIRE", filler[filler["_global"]])]:
+            for i, (_, r) in enumerate(part.iterrows()):
+                block = story_block(r, ed, "h3", with_summary=True) + [rule(.3, RULE, 2)]
+                if i == 0:
+                    block = [section_bar(title), Spacer(1, 5)] + block
+                flow.append(KeepTogether(block))
+    if df.empty and filler.empty:
         flow.append(Paragraph("No stories in this edition's window. Widen the period and print again.", S["h2"]))
+    flow.append(_EndMarker())
     doc.build(flow)
-    return buf.getvalue()
+    return doc
 
 # ======================================================================
 # ui/style.py
@@ -1022,29 +1141,30 @@ html, body, .stApp, .stApp p, .stApp span, .stApp div, .stApp label, .stApp li, 
 .kpis > div {{ background:#fff; border:1px solid {LINE}; border-radius:16px; padding:18px 20px; position:relative; overflow:hidden; }}
 .kpis > div.hot {{ border-color:#F6C7C2; background: linear-gradient(180deg, #FFF6F4, #fff 70%); }}
 .kpis > div.hot:before {{ content:""; position:absolute; left:0; top:0; right:0; height:3px; background: linear-gradient(90deg, {ORANGE}, {RED}); }}
-.kpis .k {{ font-size:12px; font-weight:600; letter-spacing:.08em; text-transform:uppercase; color:{MUTED}; }}
+.kpis .k {{ font-size:12px; font-weight:600; letter-spacing:.08em; text-transform:uppercase; color:#44403C; }}
 .kpis .v {{ font-family:{DISPLAY_STACK} !important; font-size:34px; font-weight:700; letter-spacing:-.03em; color:{INK}; margin-top:8px;
   line-height:1.05; font-variant-numeric: tabular-nums; }}
 .kpis .hot .v {{ color:{RED}; }}
 /* ===== overview cards ===== */
 .ov {{ display:grid; grid-template-columns: 1.15fr 1fr .95fr; gap:14px; }}
 .ov > div {{ background:#fff; border:1px solid {LINE}; border-radius:16px; padding:20px 22px; }}
-.ov h6 {{ font-size:12px !important; font-weight:700 !important; letter-spacing:.1em; text-transform:uppercase; color:#57534E !important;
+.ov h6 {{ font-size:12px !important; font-weight:700 !important; letter-spacing:.1em; text-transform:uppercase; color:{INK} !important;
   margin:0 0 16px 0 !important; padding:0 !important; }}
 .hb {{ display:grid; grid-template-columns: 120px 1fr 56px; align-items:center; gap:12px; margin-bottom:12px; font-size:14px; color:{INK}; }}
 .hb .lab {{ white-space:nowrap; overflow:hidden; text-overflow:ellipsis; font-weight:500; }}
 .hb .trk {{ height:8px; background:#F1EFEB; border-radius:99px; overflow:hidden; }}
 .hb .trk i {{ display:block; height:100%; border-radius:99px; }}
-.hb .val {{ text-align:right; color:#57534E; font-size:13px; font-variant-numeric: tabular-nums; }}
+.hb .val {{ text-align:right; color:{INK}; font-weight:600; font-size:13px; font-variant-numeric: tabular-nums; }}
 .stack {{ display:flex; height:34px; border-radius:10px; overflow:hidden; gap:2px; }}
 .stack div {{ display:flex; align-items:center; justify-content:center; color:#fff; font-weight:600; font-size:12.5px; min-width:20px; }}
-.legend {{ display:flex; flex-wrap:wrap; gap:8px 16px; margin-top:14px; font-size:13px; color:#44403C; }}
+.legend {{ display:flex; flex-wrap:wrap; gap:8px 16px; margin-top:14px; font-size:13.5px; font-weight:500; color:{INK}; }}
+.legend span {{ color:{INK} !important; }}
 .legend i {{ width:9px; height:9px; border-radius:3px; display:inline-block; margin-right:6px; vertical-align:-1px; }}
 .cols {{ display:flex; align-items:flex-end; gap:14px; height:150px; }}
 .cols div {{ flex:1; display:flex; flex-direction:column; align-items:center; justify-content:flex-end; height:100%; font-size:13px; color:{INK}; }}
 .cols b {{ font-weight:600; margin-bottom:6px; font-variant-numeric: tabular-nums; }}
 .cols i {{ display:block; width:100%; max-width:30px; background:#D6D3CE; border-radius:6px 6px 2px 2px; }}
-.cols span {{ color:{MUTED}; margin-top:8px; font-size:12.5px; }}
+.cols span {{ color:{TEXT} !important; font-weight:500; margin-top:8px; font-size:12.5px; }}
 /* ===== section heading ===== */
 .h2 {{ font-family:{DISPLAY_STACK} !important; font-size:26px; font-weight:800; letter-spacing:-.02em; color:{INK}; margin: 22px 0 0 0; }}
 .h2sub {{ color:{MUTED}; font-size:15px; margin: 2px 0 4px 0; }}
@@ -1280,21 +1400,6 @@ def strip(frame):
                 f'<div class="vp"><div class="track">{items}{items}</div></div></div>', unsafe_allow_html=True)
 
 
-with st.container(key="appbar"):
-    a2, a3, a4 = st.columns([3, 2.1, 1.05], vertical_alignment="center")
-    q = a2.text_input("Search", placeholder="🔍  Search companies, utilities, tenders or markets…", label_visibility="collapsed")
-    status = None
-    if page == "RFPs & Tenders":
-        status = a3.radio("Status", ["Open", "Closing ≤14d", "Closed", "All"], horizontal=True,
-                          label_visibility="collapsed", key="status")
-    export_slot = a4.empty()
-
-strip(df_all)
-_title, _sub = PAGE_INTRO[page]
-st.markdown(f'<div class="hero"><div><div class="eyebrow">● {esc(page)}</div><h1>{esc(_title)}</h1>'
-            f'<p>{esc(_sub.format(n=len(SOURCES)))}</p></div><div class="art">{SUN_ART}</div></div>', unsafe_allow_html=True)
-
-
 # ================================================================== sidebar: Refine results
 def win_count(days):
     return int((df_all["published"] >= now - pd.Timedelta(days=days)).sum()) if not df_all.empty else 0
@@ -1319,10 +1424,7 @@ with st.sidebar:
     st.markdown('<div class="sec">Markets</div>', unsafe_allow_html=True)
     all_regions = sorted({r for v in df_all.get("regions", []) for r in v}) if not df_all.empty else []
     regions = st.multiselect("Region", all_regions, placeholder="All regions")
-    pool = base_w if not regions else base_w[base_w["regions"].apply(lambda v: has_any(v, regions))]
-    ccount = pd.Series([c for v in pool.get("countries", []) for c in v]).value_counts() if not pool.empty else pd.Series(dtype=int)
-    countries = st.multiselect("Country", list(ccount.index), placeholder="All countries",
-                               format_func=lambda c: f"{c} ({ccount.get(c, 0)})")
+    st.caption("Pick a single country from the selector next to the search bar.")
 
     st.markdown('<div class="sec">More filters</div>', unsafe_allow_html=True)
     min_mw = st.number_input("Minimum size (MW or MWh)", min_value=0, value=0, step=50)
@@ -1336,6 +1438,30 @@ with st.sidebar:
         st.rerun()
 
 
+# ================================================================== search / country / status bar
+ALL_C = "All countries"
+cpool = base_w if not regions else base_w[base_w["regions"].apply(lambda v: has_any(v, regions))]
+ccount = (pd.Series([c for v in cpool.get("countries", []) for c in v if c != "Global"]).value_counts()
+          if not cpool.empty else pd.Series(dtype=int))
+copts = [ALL_C] + list(ccount.index)
+if st.session_state.get("country") not in copts:      # keep a chosen country even if it has 0 items in this window
+    if st.session_state.get("country"):
+        copts.append(st.session_state["country"])
+with st.container(key="appbar"):
+    a2, a5, a3, a4, a6 = st.columns([2.15, 1.45, 1.85, 0.95, 0.95], vertical_alignment="center")
+    q = a2.text_input("Search", placeholder="🔍  Search companies, utilities, tenders or markets…", label_visibility="collapsed")
+    country = a5.selectbox("Country", copts, key="country", label_visibility="collapsed",
+                           format_func=lambda c: f"🌍  All countries · {int(ccount.sum())}" if c == ALL_C
+                           else f"{flag(c)}  {c} · {int(ccount.get(c, 0))}")
+    status = None
+    if page == "RFPs & Tenders":
+        status = a3.radio("Status", ["Open", "Closing ≤14d", "Closed", "All"], horizontal=True,
+                          label_visibility="collapsed", key="status")
+    export_slot = a4.empty()
+    report_slot = a6.empty()
+country = None if country == ALL_C else country
+
+
 # ================================================================== filtering
 df = base_w.copy()
 if not df.empty:
@@ -1343,8 +1469,8 @@ if not df.empty:
         df = df[df["sectors"].apply(lambda v: tech in v)]
     if regions:
         df = df[df["regions"].apply(lambda v: has_any(v, regions))]
-    if countries:
-        df = df[df["countries"].apply(lambda v: has_any(v, countries))]
+    if country:
+        df = df[df["countries"].apply(lambda v: country in v)]
     if sources:
         df = df[df["source"].isin(sources)]
     if q:
@@ -1362,8 +1488,25 @@ def of_type(*types):
     return df[df["type"].isin(types)] if not df.empty else df
 
 
+# ================================================================== ticker + page hero
+ticker_src = df_all if not country or df_all.empty else df_all[df_all["countries"].apply(lambda v: country in v)]
+strip(ticker_src if not ticker_src.empty else df_all)
+_title, _sub = PAGE_INTRO[page]
+if country:
+    _eyebrow = f"● {esc(page)} · country view"
+    _h1 = f"{flag(country)} {esc(country)}"
+    _p = f"{esc(_title)} for {esc(country)} · {len(df):,} stories in view. {esc(_sub.format(n=len(SOURCES)))}"
+else:
+    _eyebrow, _h1, _p = f"● {esc(page)}", esc(_title), esc(_sub.format(n=len(SOURCES)))
+st.markdown(f'<div class="hero"><div><div class="eyebrow">{_eyebrow}</div><h1>{_h1}</h1>'
+            f'<p>{_p}</p></div><div class="art">{SUN_ART}</div></div>', unsafe_allow_html=True)
+
+
 # ================================================================== components
 def kpis(items):
+    if country:   # "Markets" is always 1 inside a country view; show how many sources cover it instead
+        n_src = df["publisher"].nunique() if not df.empty else 0
+        items = [(f"{n_src}", "Sources covering", red) if k == "Markets" else (v, k, red) for v, k, red in items]
     cells = "".join(f'<div class="{"hot" if red else ""}"><div class="k">{k}</div><div class="v">{v}</div></div>' for v, k, red in items)
     st.markdown(f'<div class="kpis">{cells}</div>', unsafe_allow_html=True)
 
@@ -1510,6 +1653,70 @@ def excel_export(frame, name):
                                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
 
+@st.cache_data(ttl=REFRESH_SEC, show_spinner=False, max_entries=24)
+def _report_pdf(ids: tuple, pool_key: tuple, edition: str, kicker: str, tz: str, _frame, _pool):
+    return build_newspaper(_frame, edition=edition, brand=BRAND, kicker=kicker, pool=_pool, tz=tz)
+
+
+COUNTRY_TZ = {"India": "Asia/Kolkata", "United States": "America/New_York", "United Kingdom": "Europe/London",
+              "Australia": "Australia/Sydney", "United Arab Emirates": "Asia/Dubai"}
+
+
+def tz_for(country_name=None, edition_name=""):
+    if country_name in COUNTRY_TZ:
+        return COUNTRY_TZ[country_name]
+    for key, tz in [("India", "Asia/Kolkata"), ("Americas", "America/New_York"), ("Europe", "Europe/London")]:
+        if edition_name.startswith(key):
+            return tz
+    return "UTC"
+
+
+def topup_pool(days=30):
+    """Recent stories (same country/regions as the view) used to fill any space left on the last page."""
+    if df_all.empty:
+        return df_all
+    recent = df_all[df_all["published"] >= now - pd.Timedelta(days=days)]
+    if not country and not regions:
+        return recent.head(300).assign(_global=False)
+    local = recent[recent["countries"].apply(lambda v: country in v)] if country else \
+        recent[recent["regions"].apply(lambda v: has_any(v, regions))]
+    rest = recent[~recent["id"].isin(local["id"])]
+    return pd.concat([local.head(200).assign(_global=False), rest.head(150).assign(_global=True)], ignore_index=True)
+
+
+def report(frame, section):
+    """Newspaper-format PDF of exactly what is on screen (page + country + filters)."""
+    if frame is None or frame.empty:
+        return
+    where = f"{country} edition" if country else (" / ".join(regions) + " edition" if regions else "Global edition")
+    extra = f" · {tech}" if tech != "All technologies" else ""
+    edition = f"{where} · {section}{extra} · {window}"
+    pool = topup_pool()
+    pdf = _report_pdf(tuple(frame["id"]), tuple(pool["id"].head(150)), edition, f"{section} report",
+                      tz_for(country), frame.head(400), pool)
+    slug = (country or "global").replace(" ", "_")
+    report_slot.download_button("📰  Report PDF", pdf, mime="application/pdf", use_container_width=True,
+                                file_name=f"Sunstripe_Intel_{section.replace(' & ', '_').replace(' ', '_')}_{slug}_"
+                                          f"{datetime.now():%Y-%m-%d}.pdf", help="Download this view as a newspaper-style PDF")
+
+
+def left_panel(frame, title):
+    """'By market' bars; inside a country view, show the top sources for that country instead."""
+    if country:
+        s = frame["publisher"].value_counts().head(5) if not frame.empty else pd.Series(dtype=int)
+        return hbars(f"Top sources · {esc(country)}", [(k, int(v), str(v)) for k, v in s.items()])
+    return hbars(title, market_counts(frame))
+
+
+def gw_panel(frame):
+    if country and not frame.empty:
+        x = frame[["sectors", "size_mw"]].explode("sectors").groupby("sectors")["size_mw"].sum().div(1000)
+        x = x[x > 0].sort_values(ascending=False).head(5)
+        return hbars(f"Disclosed targets by technology (GW)",
+                     [(k, float(v), f"{v:,.1f}".removesuffix(".0") + " GW") for k, v in x.items()])
+    return hbars("Disclosed targets by market (GW)", market_gw(frame) if not frame.empty else [])
+
+
 def heading(title, sub):
     st.markdown(f'<div class="h2">{title}</div><div class="h2sub">{sub}</div>', unsafe_allow_html=True)
 
@@ -1558,11 +1765,12 @@ if page == "Live News":
           (f"{len({c for v in df.get('countries', []) for c in v if c != 'Global'})}", "Markets", False),
           (f"{int(df['watch'].apply(bool).sum()) if not df.empty else 0}", "Watchlist hits", False)])
     days, hi = by_day(df)
-    overview(hbars("Signals by market", market_counts(df)), stack("Technology coverage", df),
+    overview(left_panel(df, "Signals by market"), stack("Technology coverage", df),
              columns_chart("Activity · last 7 days", days, hi))
     top_stories(df)
     heading("Live news", f"{len(df):,} signals · newest first · select a headline to open the source")
     csv_export(df, "news")
+    report(df, "Live News")
     news_table(df, "news")
 
 elif page == "RFPs & Tenders":
@@ -1589,11 +1797,12 @@ elif page == "RFPs & Tenders":
             m1 = m0 + pd.DateOffset(months=1)
             months.append((m0.strftime("%b"), int(((rfp["deadline"] >= m0) & (rfp["deadline"] < m1)).sum())))
         months.append(("TBD", int(rfp["deadline"].isna().sum())))
-    overview(hbars("Disclosed targets by market (GW)", market_gw(rfp) if not rfp.empty else []),
+    overview(gw_panel(rfp),
              stack("Technology coverage", rfp), columns_chart("Deadlines by month", months or [("—", 0)], 0))
     heading("RFP pipeline", f"{len(rfp):,} {status.lower() if status != 'All' else ''} opportunities · tenders, RfS, RFPs, "
                             "EOIs and auctions · select a bid to open the notice")
     excel_export(rfp, "rfp_pipeline")
+    report(rfp, "RFPs & Tenders")
     news_table(rfp, "rfp", mode="rfp")
 
 elif page in ("Regulation", "Deals & PPAs"):
@@ -1605,7 +1814,7 @@ elif page in ("Regulation", "Deals & PPAs"):
           (f"{len({c for v in frame.get('countries', []) for c in v if c != 'Global'})}" if not frame.empty else "0", "Markets", False),
           (f"{frame['source'].nunique() if not frame.empty else 0}", "Sources", False)])
     days, hi = by_day(frame)
-    overview(hbars(f"{label} by market", market_counts(frame)), stack("Technology coverage", frame),
+    overview(left_panel(frame, f"{label} by market"), stack("Technology coverage", frame),
              columns_chart("Activity · last 7 days", days, hi))
     if page == "Regulation":
         heading("Market regulation & policy", "FERC, CERC, MNRE, state PUCs, Ofgem, EU — interconnection, large-load tariffs, "
@@ -1613,6 +1822,7 @@ elif page in ("Regulation", "Deals & PPAs"):
     else:
         heading("Deals, PPAs & project milestones", "M&A, financing, offtake and PPAs, commissioning and construction")
     csv_export(frame, page.split()[0].lower())
+    report(frame, page)
     news_table(frame, page)
 
 elif page == "Analytics":
@@ -1621,11 +1831,12 @@ elif page == "Analytics":
 
     def styled(fig, height=360, **kw):
         fig.update_layout(font=dict(family=_PF, color=INK, size=13), plot_bgcolor="#fff", paper_bgcolor="#fff",
-                          margin=dict(l=14, r=14, t=56, b=14), legend=dict(orientation="h", y=-0.15, x=0, title=None),
-                          title=dict(font=dict(size=13, color="#374151", family=_PF), x=0.01, xanchor="left"),
-                          hoverlabel=dict(font=dict(family=_PF)))
-        fig.update_xaxes(showgrid=False, linecolor=LINE, title=None)
-        fig.update_yaxes(gridcolor="#F1F2F4", zeroline=False, title=None)
+                          margin=dict(l=14, r=14, t=56, b=14),
+                          legend=dict(orientation="h", y=-0.15, x=0, title=None, font=dict(color=INK, size=13, family=_PF)),
+                          title=dict(font=dict(size=13, color=INK, family=_PF), x=0.01, xanchor="left"),
+                          hoverlabel=dict(font=dict(family=_PF, color=INK), bgcolor="#fff"))
+        fig.update_xaxes(showgrid=False, linecolor="#C9C6C0", title=None, tickfont=dict(color=INK, size=12.5))
+        fig.update_yaxes(gridcolor="#EFEDE9", zeroline=False, title=None, tickfont=dict(color=INK, size=12.5))
         fig.update_layout(height=height, **kw)
         return fig
 
@@ -1635,6 +1846,7 @@ elif page == "Analytics":
     if df.empty:
         st.info("No data in the current filter window.")
     else:
+        report(df, "Market Analytics")
         kpis([(f"{len(df):,}", "Signals", False), (f"{len(of_type('RFP / Tender')):,}", "RFPs & tenders", True),
               (f"{len(of_type('Policy & Regulation')):,}", "Regulatory moves", False),
               (f"{len(of_type('Deals & Finance')):,}", "Deals", False),
@@ -1697,22 +1909,40 @@ elif page == "Newspaper":
     PERIODS = {"Last 24 hours": 1, "Last 48 hours": 2, "Last 7 days": 7}
     heading("Build today's edition", "Pick an edition and period. The PDF updates automatically as new stories arrive.")
     e1, e2, e3, e4 = st.columns([1.3, 1, 1, 1.2], vertical_alignment="bottom")
-    edition = e1.selectbox("Edition", list(EDITIONS))
+    if country:                                   # the selected country gets its own edition, listed first
+        EDITIONS = {f"{country} Edition": ("country", country), **EDITIONS}
+    edition = e1.selectbox("Edition", list(EDITIONS),
+                           format_func=lambda e: f"{flag(country)}  {e}" if country and e.startswith(country) else e)
     period = e2.selectbox("Covering", list(PERIODS))
-    per_section = e3.slider("Stories per section", 4, 15, 9)
+    per_section = e3.slider("Max stories per section", 4, 30, 15)
     paper_df = df_all[df_all["published"] >= now - pd.Timedelta(days=PERIODS[period])] if not df_all.empty else df_all
-    if EDITIONS[edition] and not paper_df.empty:
-        paper_df = paper_df[paper_df["regions"].apply(lambda v: has_any(v, EDITIONS[edition]) or v == ["Global"])]
+    sel = EDITIONS[edition]
+    if sel and not paper_df.empty:
+        if isinstance(sel, tuple):
+            paper_df = paper_df[paper_df["countries"].apply(lambda v: sel[1] in v)]
+        else:
+            paper_df = paper_df[paper_df["regions"].apply(lambda v: has_any(v, sel) or v == ["Global"])]
 
     @st.cache_data(ttl=REFRESH_SEC, show_spinner=False)
-    def make_pdf(ids: tuple, edition: str, per: int, _frame):
-        return build_newspaper(_frame, edition=edition, brand=BRAND, max_per_section=per)
+    def make_pdf(ids: tuple, pool_key: tuple, edition: str, per: int, tz: str, _frame, _pool):
+        return build_newspaper(_frame, edition=edition, brand=BRAND, max_per_section=per, pool=_pool, tz=tz)
 
     if paper_df.empty:
         st.info("No stories for this edition and period yet.")
     else:
         with st.spinner("Typesetting today's edition…"):
-            pdf = make_pdf(tuple(paper_df["id"]), edition, per_section, paper_df)
+            recent = df_all[df_all["published"] >= now - pd.Timedelta(days=30)]
+            if sel and isinstance(sel, tuple):
+                local = recent[recent["countries"].apply(lambda v: sel[1] in v)]
+            elif sel:
+                local = recent[recent["regions"].apply(lambda v: has_any(v, sel))]
+            else:
+                local = recent
+            rest = recent[~recent["id"].isin(local["id"])]
+            pool = pd.concat([local.head(200).assign(_global=False), rest.head(150).assign(_global=True)],
+                             ignore_index=True)
+            pdf = make_pdf(tuple(paper_df["id"]), tuple(pool["id"].head(150)), edition, per_section,
+                           tz_for(sel[1] if isinstance(sel, tuple) else None, edition), paper_df, pool)
         e4.download_button("⤓  Download today's edition (PDF)", pdf, type="primary", use_container_width=True,
                            file_name=f"{BRAND}_Energy_Daily_{edition.split()[0]}_{datetime.now():%Y-%m-%d}.pdf",
                            mime="application/pdf")
@@ -1732,9 +1962,9 @@ elif page == "Newspaper":
             f'<span>{len(paper_df)} stories</span></div>'
             f'<div class="lead">{esc(lr["title"])}</div><div class="deck">{esc(trim(lr["summary"], 260))}</div>'
             f'<div class="cols3">{cols_html}</div></div>', unsafe_allow_html=True)
-        st.caption("Preview of the front page. The PDF is an A3 broadsheet: masthead, numbers strip, lead story, "
-                   "Tender Watch table and sections for Solar, Storage, Wind, Data Centres, Policy and Deals; "
-                   "every headline links to the original article.")
+        st.caption("Preview of the front page. The PDF is an A3 broadsheet: every story carries the date and hour it was "
+                   "published (IST for India, ET for the Americas, UK time for Europe, otherwise UTC), and every page is "
+                   "filled edge to edge; any space left after the edition's stories is topped up with the latest wire stories.")
 
 elif page == "Sources":
     heading("Feed status", f"{sum(s['ok'] for s in statuses)}/{len(statuses)} sources online · last fetch "
