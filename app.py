@@ -882,217 +882,248 @@ def build_newspaper(df: pd.DataFrame, edition: str = "Global Edition", brand: st
 # ======================================================================
 # ui/style.py
 # ======================================================================
-# Visual system: black masthead, white workspace, monochrome data with a single red accent.
+# Sunstripe Intel design system: warm off-white canvas, white cards, ink text, one Sunstripe-red accent.
 
 BRAND = "Sunstripe"
 BRAND_SUFFIX = "Intel"
 
-INK = "#0B0B0C"
-TEXT = "#111827"
-MUTED = "#6B7280"
-LINE = "#E5E7EB"
+INK = "#141414"
+TEXT = "#1F2328"
+MUTED = "#6B6F76"
+LINE = "#E8E6E1"
 RED = "#E5372B"
-DARK_RED = "#A50E0E"
-INDIGO = RED  # legacy alias used by older helpers
+DARK_RED = "#B8241B"
+ORANGE = "#FF7A2F"
+CANVAS = "#F7F6F3"
+INDIGO = RED  # legacy alias
 
 SECTOR_COLORS = {
-    "Solar": "#0B0B0C",
+    "Solar": "#F59E0B",
     "BESS": "#E5372B",
-    "Wind": "#4B5563",
-    "Data Center": "#9B1C1C",
-    "Grid": "#9CA3AF",
-    "Hydrogen": "#C7CBD1",
-    "General": "#D9DCE1",
+    "Wind": "#2563EB",
+    "Data Center": "#7C3AED",
+    "Grid": "#64748B",
+    "Hydrogen": "#14B8A6",
+    "General": "#A8A29E",
 }
-SECTOR_LABEL = {"BESS": "BESS", "Data Center": "Data Center"}
 TYPE_COLORS = {
     "RFP / Tender": "#E5372B",
-    "Policy & Regulation": "#0B0B0C",
-    "Deals & Finance": "#4B5563",
-    "Projects": "#6B7280",
-    "News": "#9CA3AF",
+    "Policy & Regulation": "#141414",
+    "Deals & Finance": "#15803D",
+    "Projects": "#2563EB",
+    "News": "#78716C",
 }
 
-FONT = "Inter"
-FONT_URL = "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap"
 FONT_STACK = "'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif"
+DISPLAY_STACK = "'Inter Tight', 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
 
 SECTOR_ICONS = {
     "Solar": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2.5M12 19.5V22M2 12h2.5M19.5 12H22M4.9 4.9l1.8 1.8M17.3 17.3l1.8 1.8M4.9 19.1l1.8-1.8M17.3 6.7l1.8-1.8"/></svg>',
     "BESS": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="7" width="17" height="10" rx="2"/><path d="M21.5 10.5v3M11.5 9l-2.5 3.5h3.5L10 16"/></svg>',
     "Wind": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="9" r="1.4"/><path d="M12 7.6V2.5M13.2 9.7l4.4 2.6M10.8 9.7l-4.4 2.6M12 10.5 11 22h2l-1-11.5"/></svg>',
-    "Data Center": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="3.5" y="3" width="17" height="5" rx="1.5"/><rect x="3.5" y="9.5" width="17" height="5" rx="1.5"/><rect x="3.5" y="16" width="17" height="5" rx="1.5"/><path d="M7 5.5h.01M7 12h.01M7 18.5h.01"/></svg>',
+    "Data Center": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="3.5" y="3" width="17" height="5" rx="1.5"/><rect x="3.5" y="9.5" width="17" height="5" rx="1.5"/><rect x="3.5" y="16" width="17" height="5" rx="1.5"/></svg>',
     "Grid": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 4.5 13.5H12L11 22l8.5-11.5H12L13 2z"/></svg>',
     "Hydrogen": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3s6 6.5 6 11a6 6 0 0 1-12 0c0-4.5 6-11 6-11z"/></svg>',
     "General": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 6h16M4 12h16M4 18h10"/></svg>',
 }
-LOGO = ('<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="#fff" stroke-width="2.2" '
-        'stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 4.5 13.5H12L11 22l8.5-11.5H12L13 2z"/></svg>')
 
-CSS = f"""
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<style>
-@import url('{FONT_URL}');
+# Logo: a setting sun cut by horizontal stripes
+LOGO = ('<svg viewBox="0 0 32 32" width="34" height="34"><defs><linearGradient id="lg" x1="0" y1="0" x2="0" y2="1">'
+        '<stop offset="0" stop-color="#FF7A2F"/><stop offset="1" stop-color="#E5372B"/></linearGradient></defs>'
+        '<rect width="32" height="32" rx="9" fill="#141414"/><circle cx="16" cy="17" r="8.5" fill="url(#lg)"/>'
+        '<rect x="5" y="17.2" width="22" height="1.8" fill="#141414"/><rect x="5" y="20.6" width="22" height="1.8" fill="#141414"/>'
+        '<rect x="5" y="24" width="22" height="1.8" fill="#141414"/></svg>')
+
+# Decorative sun-stripe artwork for page heroes
+SUN_ART = ('<svg viewBox="0 0 240 150" width="240" height="150" aria-hidden="true"><defs>'
+           '<linearGradient id="sg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#FFB547"/>'
+           '<stop offset=".55" stop-color="#FF7A2F"/><stop offset="1" stop-color="#E5372B"/></linearGradient>'
+           '<clipPath id="sc"><circle cx="120" cy="120" r="96"/></clipPath></defs>'
+           '<g clip-path="url(#sc)"><rect x="0" y="0" width="240" height="150" fill="url(#sg)"/>'
+           + "".join(f'<rect x="0" y="{y}" width="240" height="{h}" fill="#FFFFFF"/>'
+                     for y, h in [(78, 3), (92, 4), (106, 6), (121, 8), (137, 12)])
+           + '</g></svg>')
+
+_CSS = f"""
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Inter+Tight:wght@600;700;800&display=swap');
 html, body, .stApp, .stApp p, .stApp span, .stApp div, .stApp label, .stApp li, .stApp a, .stApp td, .stApp th,
-.stApp h1, .stApp h2, .stApp h3, .stApp h4, .stApp input, .stApp textarea, .stApp button, [data-baseweb] *,
-[data-testid="stSidebar"] * {{ font-family: {FONT_STACK} !important; }}
+.stApp input, .stApp textarea, .stApp button, [data-baseweb] *, [data-testid="stSidebar"] * {{ font-family: {FONT_STACK} !important; }}
+.stApp h1, .stApp h2, .stApp h3, .disp, .disp * {{ font-family: {DISPLAY_STACK} !important; }}
 [data-testid="stIconMaterial"], span[class*="material-symbols"], .material-icons {{ font-family: 'Material Symbols Rounded' !important; }}
-.stApp {{ background:#fff; color:{TEXT}; -webkit-font-smoothing:antialiased; }}
+.stApp {{ background:{CANVAS}; color:{TEXT}; -webkit-font-smoothing:antialiased; font-feature-settings: "cv11", "ss01"; }}
 [data-testid="stHeader"] {{ background: transparent; height: 0; }}
 [data-testid="stToolbar"], #MainMenu, footer {{ visibility: hidden; }}
-.block-container {{ padding: 0 2.2rem 3rem 2.2rem !important; max-width: 100% !important; }}
-[data-testid="stVerticalBlock"] {{ gap: .6rem; }}
-
-/* ---------- ticker strip (top) ---------- */
-.strip {{ margin: 0 -2.2rem; height: 46px; border-top: 4px solid {INK}; border-bottom:1px solid {LINE}; background:#F7F7F8;
-  overflow:hidden; display:flex; align-items:center; }}
-.strip .track {{ display:inline-flex; white-space:nowrap; animation: tick 220s linear infinite; }}
-.strip:hover .track {{ animation-play-state: paused; }}
-.strip a {{ display:inline-flex; align-items:center; gap:10px; padding: 0 26px; border-right:1px solid {LINE}; height:46px;
-  color:{TEXT} !important; text-decoration:none; font-size:14px; font-weight:500; }}
-.strip a b {{ font-weight:700; font-size:12px; letter-spacing:.04em; }}
-.strip a:hover {{ background:#fff; }}
-@keyframes tick {{ from {{ transform: translateX(0); }} to {{ transform: translateX(-50%); }} }}
-
-/* ---------- black masthead ---------- */
-.mast {{ margin: 0 -2.2rem; background:{INK}; color:#fff; display:grid; grid-template-columns: 1fr auto 1fr; align-items:center;
-  padding: 22px 2.2rem; border-bottom:1px solid #26272B; }}
-.mast .t {{ font-size: 34px; font-weight: 600; letter-spacing:-.02em; color:#fff; text-align:center; }}
-.mast .r {{ display:flex; justify-content:flex-end; align-items:center; gap:28px; }}
-.mast .r span {{ color:#fff; font-weight:700; font-size:18px; }}
-.mast .sub {{ background:{DARK_RED}; color:#fff !important; font-weight:700; font-size:18px; padding: 12px 30px; border-radius:999px;
-  text-decoration:none; }}
-.mast .l {{ color:#9CA3AF; font-size:13px; font-weight:500; display:flex; align-items:center; gap:8px; }}
-.dot {{ width:8px; height:8px; border-radius:50%; background:#22C55E; display:inline-block; box-shadow:0 0 0 0 rgba(34,197,94,.7);
-  animation:pulse 1.8s infinite; }}
-@keyframes pulse {{ 0%{{box-shadow:0 0 0 0 rgba(34,197,94,.7)}} 70%{{box-shadow:0 0 0 9px rgba(34,197,94,0)}} 100%{{box-shadow:0 0 0 0 rgba(34,197,94,0)}} }}
-
-/* ---------- black nav (styled st.radio) ---------- */
-.st-key-navbar {{ margin: -0.6rem -2.2rem 0 -2.2rem; background:{INK}; padding: 6px 2.2rem 10px 2.2rem; }}
-.st-key-navbar [role="radiogroup"] {{ justify-content:center; gap: 6px 40px; flex-wrap: wrap; }}
-.st-key-navbar label {{ padding: 10px 2px !important; margin:0 !important; border-bottom: 3px solid transparent; cursor:pointer; }}
+.block-container {{ padding: 0 2.4rem 4rem 2.4rem !important; max-width: 1480px !important; }}
+[data-testid="stVerticalBlock"] {{ gap: .75rem; }}
+.stApp p {{ color:{TEXT}; }}
+/* ===== header ===== */
+.mast {{ margin: 0 -2.4rem; padding: 16px 2.4rem; background:#fff; display:grid; grid-template-columns: 1fr auto 1fr;
+  align-items:center; border-bottom:1px solid {LINE}; }}
+.mast .brand {{ display:flex; align-items:center; gap:12px; }}
+.mast .name {{ font-family:{DISPLAY_STACK} !important; font-weight:800; font-size:22px; letter-spacing:-.02em; color:{INK}; line-height:1; }}
+.mast .name span {{ color:{RED}; font-family:{DISPLAY_STACK} !important; }}
+.mast .tagl {{ font-size:12px; color:{MUTED}; margin-top:4px; letter-spacing:.01em; }}
+.mast .live {{ display:inline-flex; align-items:center; gap:8px; font-size:13px; font-weight:500; color:#3F3F46;
+  background:{CANVAS}; border:1px solid {LINE}; padding:6px 14px; border-radius:999px; }}
+.mast .r {{ display:flex; justify-content:flex-end; align-items:center; gap:18px; }}
+.mast .who {{ font-size:14px; font-weight:600; color:{INK}; }}
+.mast .sub {{ background: linear-gradient(135deg, {ORANGE}, {RED} 60%); color:#fff !important; font-weight:600; font-size:14px;
+  padding: 10px 22px; border-radius:999px; text-decoration:none; box-shadow: 0 6px 16px -6px rgba(229,55,43,.6); }}
+.sunline {{ margin: 0 -2.4rem; height:3px; background: linear-gradient(90deg, #FFB547, {ORANGE} 35%, {RED} 70%, {DARK_RED}); }}
+.dot {{ width:8px; height:8px; border-radius:50%; background:#16A34A; display:inline-block; box-shadow:0 0 0 0 rgba(22,163,74,.6); animation:pulse 1.8s infinite; }}
+@keyframes pulse {{ 0%{{box-shadow:0 0 0 0 rgba(22,163,74,.6)}} 70%{{box-shadow:0 0 0 8px rgba(22,163,74,0)}} 100%{{box-shadow:0 0 0 0 rgba(22,163,74,0)}} }}
+/* ===== nav: pill track ===== */
+.st-key-navbar {{ padding: 18px 0 2px 0; }}
+.st-key-navbar [role="radiogroup"] {{ display:inline-flex; flex-wrap:wrap; gap:4px; background:#EEEDE9; padding:5px; border-radius:999px; }}
+.st-key-navbar label {{ margin:0 !important; padding: 9px 18px !important; border-radius:999px; cursor:pointer; transition: background .15s; }}
 .st-key-navbar label > div:first-child {{ display:none !important; }}
-.st-key-navbar label p, .st-key-navbar label div {{ color:#fff !important; font-weight:700 !important; font-size:19px !important; letter-spacing:-.01em; }}
-.st-key-navbar label:has(input:checked) {{ border-bottom-color:{RED}; }}
-.st-key-navbar label:hover p {{ color:#D1D5DB !important; }}
-
-/* ---------- app bar ---------- */
-.st-key-appbar {{ margin: 0 -2.2rem; padding: 14px 2.2rem; border-bottom:1px solid {LINE}; background:#fff; }}
-.brandrow {{ display:flex; align-items:center; gap:14px; height:52px; }}
-.brandrow .logo {{ width:44px; height:44px; border-radius:8px; background:{RED}; display:flex; align-items:center; justify-content:center; }}
-.brandrow .name {{ font-size:22px; font-weight:700; color:{INK}; letter-spacing:-.01em; white-space:nowrap; }}
-.st-key-appbar [data-testid="stTextInput"] input {{ height:50px; font-size:16px; background:#F9FAFB; }}
-.st-key-appbar [data-testid="stTextInput"] > div > div {{ border-radius:8px; border-color:{LINE}; }}
-.st-key-appbar [role="radiogroup"] {{ border:1px solid {LINE}; border-radius:8px; padding:4px; gap:0; display:inline-flex; flex-wrap:nowrap; }}
-.st-key-appbar [role="radiogroup"] label {{ padding: 8px 18px !important; margin:0 !important; border-radius:6px; }}
+.st-key-navbar label p {{ font-size:14.5px !important; font-weight:600 !important; color:#44403C !important; white-space:nowrap; }}
+.st-key-navbar label:hover {{ background:#fff; }}
+.st-key-navbar label:has(input:checked) {{ background:{INK}; box-shadow: 0 4px 10px -4px rgba(0,0,0,.4); }}
+.st-key-navbar label:has(input:checked) p {{ color:#fff !important; }}
+/* ===== search / status / export bar ===== */
+.st-key-appbar {{ padding: 6px 0 4px 0; }}
+.st-key-appbar [data-testid="stTextInput"] input {{ height:48px; font-size:15px; background:#fff; padding-left:18px; }}
+.st-key-appbar [data-testid="stTextInput"] > div > div {{ border-radius:12px; border:1px solid {LINE}; background:#fff; }}
+.st-key-appbar [data-testid="stTextInput"] > div > div:focus-within {{ border-color:{RED}; box-shadow:0 0 0 3px rgba(229,55,43,.12); }}
+.st-key-appbar [role="radiogroup"] {{ display:inline-flex; flex-wrap:nowrap; gap:2px; background:#fff; border:1px solid {LINE}; border-radius:12px; padding:4px; }}
+.st-key-appbar [role="radiogroup"] label {{ margin:0 !important; padding: 8px 14px !important; border-radius:9px; }}
 .st-key-appbar [role="radiogroup"] label > div:first-child {{ display:none !important; }}
-.st-key-appbar [role="radiogroup"] label p {{ font-size:16px !important; color:#374151 !important; font-weight:500; white-space:nowrap; }}
+.st-key-appbar [role="radiogroup"] label p {{ font-size:14px !important; font-weight:500; color:#44403C !important; white-space:nowrap; }}
 .st-key-appbar [role="radiogroup"] label:has(input:checked) {{ background:{RED}; }}
 .st-key-appbar [role="radiogroup"] label:has(input:checked) p {{ color:#fff !important; font-weight:600; }}
-.st-key-appbar .stDownloadButton button, .st-key-appbar .stButton button {{ height:50px; background:#fff !important; color:{INK} !important;
-  border:1px solid {LINE} !important; font-weight:600; border-radius:8px; }}
-
-/* ---------- sidebar: Refine results ---------- */
-section[data-testid="stSidebar"] {{ background:#fff; border-right:1px solid {LINE}; min-width: 320px !important; }}
-section[data-testid="stSidebar"] .block-container, section[data-testid="stSidebar"] [data-testid="stSidebarContent"] {{ padding-top: 8px; }}
-.refine {{ font-size:19px; font-weight:700; color:{INK}; margin: 18px 0 8px 0; }}
-.sec {{ display:flex; justify-content:space-between; font-size:14px; font-weight:600; letter-spacing:.12em; color:#374151;
-  text-transform:uppercase; margin: 20px 0 4px 0; padding-top:14px; border-top:1px solid {LINE}; }}
-section[data-testid="stSidebar"] [role="radiogroup"] {{ gap: 2px; }}
-section[data-testid="stSidebar"] [role="radiogroup"] label {{ width:100%; padding: 9px 12px !important; border:1px solid transparent; border-radius:8px; margin:0 !important; }}
-section[data-testid="stSidebar"] [role="radiogroup"] label > div:first-child {{ display:none !important; }}
-section[data-testid="stSidebar"] [role="radiogroup"] label p {{ font-size:16px !important; color:#374151 !important; width:100%; }}
-section[data-testid="stSidebar"] [role="radiogroup"] label:has(input:checked) {{ border-color:#D1D5DB; box-shadow:0 1px 2px rgba(0,0,0,.05); }}
-section[data-testid="stSidebar"] [role="radiogroup"] label:has(input:checked) p {{ color:{INK} !important; font-weight:600; }}
-section[data-testid="stSidebar"] [role="radiogroup"] label > div:last-child {{ width:100%; }}
-section[data-testid="stSidebar"] label[data-testid="stWidgetLabel"] p {{ font-size:13px !important; font-weight:600; color:{MUTED} !important; }}
-
-/* ---------- KPI strip ---------- */
-.kpis {{ display:grid; grid-template-columns: repeat(5, 1fr); border-bottom:1px solid {LINE}; margin: 0 -2.2rem; padding: 26px 2.2rem 24px 2.2rem; }}
-.kpis > div {{ padding: 0 28px; border-left:1px solid {LINE}; }}
-.kpis > div:first-child {{ border-left:none; padding-left:0; }}
-.kpis .v {{ font-size:44px; font-weight:600; letter-spacing:-.03em; color:{INK}; line-height:1.1; }}
-.kpis .v.red {{ color:{RED}; }}
-.kpis .k {{ color:#374151; font-size:16px; margin-top:6px; }}
-
-/* ---------- overview row ---------- */
-.ov {{ display:grid; grid-template-columns: 1.15fr 1fr .9fr; gap:56px; padding: 30px 0 30px 0; border-bottom:1px solid {LINE}; margin-bottom: 18px; }}
-.ov h6 {{ font-size:14px !important; letter-spacing:.12em; font-weight:600 !important; color:#374151 !important; margin:0 0 18px 0; text-transform:uppercase; padding:0; }}
-.hb {{ display:grid; grid-template-columns: 130px 1fr 52px; align-items:center; gap:14px; margin-bottom:13px; font-size:15px; color:{INK}; }}
-.hb .lab {{ white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }}
-.hb .trk {{ height:6px; background:#ECEDEF; border-radius:4px; overflow:hidden; }}
-.hb .trk i {{ display:block; height:100%; border-radius:4px; background:{INK}; }}
-.hb .val {{ text-align:right; color:#4B5563; font-size:14px; }}
-.stack {{ display:flex; height:40px; border-radius:6px; overflow:hidden; gap:2px; }}
-.stack div {{ display:flex; align-items:center; justify-content:center; color:#fff; font-weight:700; font-size:14px; min-width:22px; }}
-.legend {{ display:flex; flex-wrap:wrap; gap:10px 18px; margin-top:16px; font-size:14px; color:#374151; }}
-.legend i {{ width:8px; height:8px; border-radius:50%; display:inline-block; margin-right:7px; vertical-align:middle; }}
-.cols {{ display:flex; align-items:flex-end; gap:22px; height:150px; padding-top:10px; }}
-.cols div {{ flex:1; display:flex; flex-direction:column; align-items:center; justify-content:flex-end; height:100%; font-size:14px; color:{INK}; }}
-.cols b {{ font-weight:500; margin-bottom:8px; }}
-.cols i {{ display:block; width:100%; max-width:34px; background:#6B7280; border-radius:2px 2px 0 0; }}
-.cols span {{ color:#4B5563; margin-top:10px; font-size:14px; }}
-
-/* ---------- section headings ---------- */
-.h2 {{ font-size:30px; font-weight:700; color:{INK}; letter-spacing:-.02em; margin: 6px 0 2px 0; }}
-.h2sub {{ color:#4B5563; font-size:16px; margin-bottom: 12px; }}
-
-/* ---------- pipeline table ---------- */
-.ptable {{ width:100%; border-collapse:collapse; font-size:15px; }}
-.ptable th {{ background:#F9FAFB; text-align:left; font-size:13px; letter-spacing:.12em; font-weight:600; color:#374151; text-transform:uppercase;
-  padding: 16px 18px; border-bottom:1px solid {LINE}; }}
-.ptable td {{ padding: 16px 18px; border-bottom:1px solid {LINE}; vertical-align:top; color:{TEXT}; }}
-.ptable tr:hover td {{ background:#FAFAFA; }}
-.ptable a.tt {{ color:{INK} !important; font-weight:600; text-decoration:none; font-size:16px; line-height:1.35; }}
+.stDownloadButton button {{ height:48px; border-radius:12px !important; font-weight:600 !important; background:{INK} !important;
+  color:#fff !important; border:none !important; }}
+.stDownloadButton button:hover {{ background:{RED} !important; }}
+.stDownloadButton button p {{ color:#fff !important; }}
+/* ===== ticker ===== */
+.strip {{ display:flex; align-items:center; height:44px; background:{INK}; border-radius:12px; overflow:hidden; }}
+.strip .lbl {{ flex:0 0 auto; height:100%; display:flex; align-items:center; gap:8px; padding:0 16px; color:#fff; font-size:12px;
+  font-weight:700; letter-spacing:.1em; background: linear-gradient(135deg, {ORANGE}, {RED}); }}
+.strip .vp {{ overflow:hidden; flex:1; }}
+.strip .track {{ display:inline-flex; white-space:nowrap; animation: tick 240s linear infinite; }}
+.strip:hover .track {{ animation-play-state: paused; }}
+.strip a {{ display:inline-flex; align-items:center; gap:10px; padding:0 24px; color:#E7E5E4 !important; text-decoration:none;
+  font-size:13.5px; font-weight:500; border-right:1px solid #2E2E2E; }}
+.strip a:hover {{ color:#fff !important; }}
+.strip a i {{ width:7px; height:7px; border-radius:50%; display:inline-block; }}
+.strip a em {{ color:#8A8580; font-style:normal; font-size:12px; }}
+@keyframes tick {{ from {{ transform: translateX(0); }} to {{ transform: translateX(-50%); }} }}
+/* ===== page hero ===== */
+.hero {{ display:flex; justify-content:space-between; align-items:flex-end; gap:24px; background:#fff; border:1px solid {LINE};
+  border-radius:20px; padding: 28px 32px 0 32px; overflow:hidden; margin-top:6px; }}
+.hero .eyebrow {{ display:inline-flex; align-items:center; gap:8px; font-size:12px; font-weight:700; letter-spacing:.12em; text-transform:uppercase; color:{RED}; }}
+.hero h1 {{ font-size:40px !important; font-weight:800 !important; letter-spacing:-.03em; color:{INK} !important; margin: 8px 0 6px 0 !important;
+  padding:0 !important; line-height:1.05 !important; }}
+.hero p {{ font-size:16px; color:{MUTED} !important; max-width:720px; margin:0 0 26px 0; line-height:1.5; }}
+.hero .art {{ flex:0 0 auto; align-self:flex-end; line-height:0; }}
+/* ===== KPI cards ===== */
+.kpis {{ display:grid; grid-template-columns: repeat(5, minmax(0,1fr)); gap:14px; }}
+.kpis > div {{ background:#fff; border:1px solid {LINE}; border-radius:16px; padding:18px 20px; position:relative; overflow:hidden; }}
+.kpis > div.hot {{ border-color:#F6C7C2; background: linear-gradient(180deg, #FFF6F4, #fff 70%); }}
+.kpis > div.hot:before {{ content:""; position:absolute; left:0; top:0; right:0; height:3px; background: linear-gradient(90deg, {ORANGE}, {RED}); }}
+.kpis .k {{ font-size:12px; font-weight:600; letter-spacing:.08em; text-transform:uppercase; color:{MUTED}; }}
+.kpis .v {{ font-family:{DISPLAY_STACK} !important; font-size:34px; font-weight:700; letter-spacing:-.03em; color:{INK}; margin-top:8px;
+  line-height:1.05; font-variant-numeric: tabular-nums; }}
+.kpis .hot .v {{ color:{RED}; }}
+/* ===== overview cards ===== */
+.ov {{ display:grid; grid-template-columns: 1.15fr 1fr .95fr; gap:14px; }}
+.ov > div {{ background:#fff; border:1px solid {LINE}; border-radius:16px; padding:20px 22px; }}
+.ov h6 {{ font-size:12px !important; font-weight:700 !important; letter-spacing:.1em; text-transform:uppercase; color:#57534E !important;
+  margin:0 0 16px 0 !important; padding:0 !important; }}
+.hb {{ display:grid; grid-template-columns: 120px 1fr 56px; align-items:center; gap:12px; margin-bottom:12px; font-size:14px; color:{INK}; }}
+.hb .lab {{ white-space:nowrap; overflow:hidden; text-overflow:ellipsis; font-weight:500; }}
+.hb .trk {{ height:8px; background:#F1EFEB; border-radius:99px; overflow:hidden; }}
+.hb .trk i {{ display:block; height:100%; border-radius:99px; }}
+.hb .val {{ text-align:right; color:#57534E; font-size:13px; font-variant-numeric: tabular-nums; }}
+.stack {{ display:flex; height:34px; border-radius:10px; overflow:hidden; gap:2px; }}
+.stack div {{ display:flex; align-items:center; justify-content:center; color:#fff; font-weight:600; font-size:12.5px; min-width:20px; }}
+.legend {{ display:flex; flex-wrap:wrap; gap:8px 16px; margin-top:14px; font-size:13px; color:#44403C; }}
+.legend i {{ width:9px; height:9px; border-radius:3px; display:inline-block; margin-right:6px; vertical-align:-1px; }}
+.cols {{ display:flex; align-items:flex-end; gap:14px; height:150px; }}
+.cols div {{ flex:1; display:flex; flex-direction:column; align-items:center; justify-content:flex-end; height:100%; font-size:13px; color:{INK}; }}
+.cols b {{ font-weight:600; margin-bottom:6px; font-variant-numeric: tabular-nums; }}
+.cols i {{ display:block; width:100%; max-width:30px; background:#D6D3CE; border-radius:6px 6px 2px 2px; }}
+.cols span {{ color:{MUTED}; margin-top:8px; font-size:12.5px; }}
+/* ===== section heading ===== */
+.h2 {{ font-family:{DISPLAY_STACK} !important; font-size:26px; font-weight:800; letter-spacing:-.02em; color:{INK}; margin: 22px 0 0 0; }}
+.h2sub {{ color:{MUTED}; font-size:15px; margin: 2px 0 4px 0; }}
+/* ===== tables ===== */
+.tcard {{ background:#fff; border:1px solid {LINE}; border-radius:16px; overflow:hidden; }}
+.ptable {{ width:100%; border-collapse:collapse; font-size:14.5px; }}
+.ptable th {{ text-align:left; font-size:11.5px; letter-spacing:.1em; font-weight:700; color:#57534E; text-transform:uppercase;
+  padding: 14px 18px; border-bottom:1px solid {LINE}; background:#FBFAF8; }}
+.ptable td {{ padding: 16px 18px; border-bottom:1px solid #F1EFEB; vertical-align:top; color:{TEXT}; }}
+.ptable tr:last-child td {{ border-bottom:none; }}
+.ptable tr:hover td {{ background:#FFFAF8; }}
+.ptable a.tt {{ color:{INK} !important; font-weight:600; text-decoration:none; font-size:15.5px; line-height:1.4; }}
 .ptable a.tt:hover {{ color:{RED} !important; }}
-.ptable .sm {{ color:{MUTED}; font-size:13px; margin-top:4px; }}
-.ptable .sum {{ color:#4B5563; font-size:14px; margin-top:6px; line-height:1.45; }}
-.ptable .dl {{ font-weight:600; white-space:nowrap; }}
+.ptable .sm {{ color:{MUTED}; font-size:12.5px; margin-top:4px; }}
+.ptable .sum {{ color:#57534E; font-size:13.5px; margin-top:6px; line-height:1.5; }}
+.ptable .dl {{ font-weight:700; white-space:nowrap; color:{INK}; font-variant-numeric: tabular-nums; }}
 .ptable .dl.hot {{ color:{RED}; }}
-.ptable .cap {{ font-weight:600; white-space:nowrap; }}
-.tag {{ display:inline-flex; align-items:center; gap:6px; font-size:13px; font-weight:500; color:#374151; margin: 0 8px 4px 0; white-space:nowrap; }}
-.tag i {{ width:8px; height:8px; border-radius:50%; display:inline-block; }}
-.kick {{ font-size:12px; font-weight:700; letter-spacing:.1em; text-transform:uppercase; }}
-.new {{ background:{RED}; color:#fff; font-size:10px; font-weight:700; padding:2px 6px; border-radius:4px; margin-left:8px; vertical-align:middle; }}
-.watch {{ background:#FEF3C7; color:#92400E; font-size:12px; font-weight:600; padding:2px 8px; border-radius:4px; margin-right:6px; }}
-
-/* ---------- top stories ---------- */
-.stories {{ display:grid; grid-template-columns: 1.4fr 1fr 1fr; gap:0; border-top:3px solid {INK}; border-bottom:1px solid {LINE}; margin-bottom:22px; }}
-.stories > div {{ padding: 18px 22px 20px 22px; border-left:1px solid {LINE}; }}
-.stories > div:first-child {{ border-left:none; padding-left:0; }}
-.stories a {{ color:{INK} !important; text-decoration:none; font-weight:700; letter-spacing:-.01em; line-height:1.25; display:block; margin-top:8px; }}
+.ptable .cap {{ font-weight:700; white-space:nowrap; color:{INK}; }}
+.tag {{ display:inline-flex; align-items:center; gap:6px; font-size:12px; font-weight:600; padding:3px 9px; border-radius:999px;
+  margin: 0 6px 6px 0; white-space:nowrap; }}
+.kick {{ display:inline-block; font-size:11px; font-weight:700; letter-spacing:.08em; text-transform:uppercase; padding:3px 9px; border-radius:6px; }}
+.new {{ background:{RED}; color:#fff; font-size:10px; font-weight:700; padding:2px 7px; border-radius:5px; margin-left:8px; vertical-align:2px; letter-spacing:.04em; }}
+.watch {{ background:#FEF3C7; color:#92400E; font-size:11.5px; font-weight:600; padding:2px 8px; border-radius:5px; margin-right:6px; }}
+/* ===== top stories ===== */
+.stories {{ display:grid; grid-template-columns: 1.35fr 1fr 1fr; gap:14px; }}
+.stories > div {{ background:#fff; border:1px solid {LINE}; border-radius:18px; padding:22px 24px; display:flex; flex-direction:column; }}
+.stories > div.lead {{ background:{INK}; border-color:{INK}; position:relative; overflow:hidden; }}
+.stories > div.lead:after {{ content:""; position:absolute; right:-70px; bottom:-70px; width:200px; height:200px; border-radius:50%;
+  background: radial-gradient(circle at 35% 35%, #FFB547, {ORANGE} 45%, {RED} 75%); opacity:.9; }}
+.stories a {{ font-family:{DISPLAY_STACK} !important; color:{INK} !important; text-decoration:none; font-weight:700; letter-spacing:-.015em;
+  line-height:1.2; display:block; margin-top:12px; font-size:20px; position:relative; z-index:1; }}
+.stories .lead a {{ color:#fff !important; font-size:28px; max-width:88%; }}
 .stories a:hover {{ color:{RED} !important; }}
-.stories .lead a {{ font-size:28px; }}
-.stories .side a {{ font-size:19px; }}
-.stories p {{ color:#4B5563 !important; font-size:15px; line-height:1.5; margin: 10px 0 0 0; }}
-.stories .m {{ color:{MUTED}; font-size:13px; margin-top:10px; }}
-.stories .big {{ font-size:40px; font-weight:600; letter-spacing:-.03em; color:{RED}; margin-top:10px; line-height:1; }}
-
-/* ---------- newspaper preview ---------- */
-.paper {{ background:#FCE9DC; padding: 26px 34px; border:1px solid #E8CBB8; box-shadow: 0 20px 40px -20px rgba(0,0,0,.35);
-  font-family: Georgia, 'Times New Roman', serif !important; color:#111; max-width: 1100px; margin: 8px auto; }}
+.stories .lead a:hover {{ color:#FFB547 !important; }}
+.stories p {{ color:#A8A29E !important; font-size:14.5px; line-height:1.55; margin: 12px 0 0 0; position:relative; z-index:1; max-width:68%; }}
+.stories .kick {{ align-self:flex-start; position:relative; z-index:1; }}
+.stories .m {{ color:{MUTED}; font-size:12.5px; margin-top:auto; padding-top:14px; position:relative; z-index:1; }}
+.stories .lead .m {{ color:#A8A29E; }}
+.stories .big {{ font-family:{DISPLAY_STACK} !important; font-size:34px; font-weight:800; letter-spacing:-.03em; color:{RED}; margin-top:14px; line-height:1; position:relative; z-index:1; }}
+.stories .lead .big {{ color:#fff; }}
+/* ===== sidebar ===== */
+section[data-testid="stSidebar"] {{ background:#fff; border-right:1px solid {LINE}; }}
+.refine {{ font-family:{DISPLAY_STACK} !important; font-size:20px; font-weight:800; color:{INK}; letter-spacing:-.01em; margin: 6px 0 2px 0; }}
+.refine-sub {{ font-size:13px; color:{MUTED}; margin-bottom:6px; }}
+.sec {{ font-size:11.5px; font-weight:700; letter-spacing:.12em; color:#57534E; text-transform:uppercase; margin: 18px 0 6px 0; }}
+section[data-testid="stSidebar"] [role="radiogroup"] {{ gap:2px; }}
+section[data-testid="stSidebar"] [role="radiogroup"] label {{ width:100%; padding: 8px 12px !important; border-radius:10px; margin:0 !important; }}
+section[data-testid="stSidebar"] [role="radiogroup"] label:hover {{ background:{CANVAS}; }}
+section[data-testid="stSidebar"] [role="radiogroup"] label > div:first-child {{ display:none !important; }}
+section[data-testid="stSidebar"] [role="radiogroup"] label p {{ font-size:14.5px !important; color:#44403C !important; }}
+section[data-testid="stSidebar"] [role="radiogroup"] label:has(input:checked) {{ background:#FDECEA; }}
+section[data-testid="stSidebar"] [role="radiogroup"] label:has(input:checked) p {{ color:{DARK_RED} !important; font-weight:600; }}
+section[data-testid="stSidebar"] label[data-testid="stWidgetLabel"] p {{ font-size:12.5px !important; font-weight:600; color:{MUTED} !important; }}
+section[data-testid="stSidebar"] .stButton button {{ border-radius:10px; border:1px solid {LINE}; font-weight:600; }}
+/* ===== plotly cards ===== */
+div[data-testid="stPlotlyChart"] {{ background:#fff; border:1px solid {LINE}; border-radius:16px; padding:8px; }}
+/* ===== newspaper preview ===== */
+.paper {{ background:#FCE9DC; padding: 26px 34px; border-radius:6px; box-shadow: 0 30px 60px -30px rgba(0,0,0,.45); color:#111; max-width: 1100px; margin: 8px auto; }}
 .stApp .paper, .stApp .paper div, .stApp .paper p, .stApp .paper span, .stApp .paper a, .stApp .paper h5 {{ font-family: Georgia, 'Times New Roman', serif !important; }}
 .stApp .paper .sh {{ font-family: Arial, Helvetica, sans-serif !important; }}
 .paper .mt {{ text-align:center; font-size:64px; font-weight:700; letter-spacing:-.02em; line-height:1; }}
 .paper .ms {{ text-align:center; font-size:14px; letter-spacing:.5em; margin-top:6px; }}
-.paper .dl {{ display:flex; justify-content:space-between; border-top:3px double #111; border-bottom:1px solid #111; padding:5px 0; margin:14px 0; font-size:12px;
-  letter-spacing:.08em; text-transform:uppercase; }}
+.paper .dl {{ display:flex; justify-content:space-between; border-top:3px double #111; border-bottom:1px solid #111; padding:5px 0; margin:14px 0; font-size:12px; letter-spacing:.08em; text-transform:uppercase; }}
 .paper .lead {{ font-size:40px; font-weight:700; line-height:1.08; margin: 6px 0 8px 0; }}
 .paper .deck {{ font-style:italic; font-size:17px; color:#333; }}
 .paper .cols3 {{ display:grid; grid-template-columns: repeat(3,1fr); gap: 0 22px; margin-top: 14px; border-top:1px solid #111; padding-top:10px; }}
 .paper .cols3 > div {{ border-left:1px solid #C9A994; padding-left:16px; }}
 .paper .cols3 > div:first-child {{ border-left:none; padding-left:0; }}
-.paper .sh {{ background:{DARK_RED}; color:#fff; font-family:Arial, sans-serif !important; font-weight:700; font-size:12px; letter-spacing:.12em;
-  padding:3px 8px; display:inline-block; margin-bottom:6px; }}
+.paper .sh {{ background:{DARK_RED}; color:#fff; font-weight:700; font-size:12px; letter-spacing:.12em; padding:3px 8px; display:inline-block; margin-bottom:6px; }}
 .paper h5 {{ font-size:18px !important; line-height:1.2; margin:6px 0 4px 0 !important; font-weight:700; color:#111 !important; padding:0; }}
 .paper p {{ font-size:14px; line-height:1.45; color:#222 !important; margin:0 0 10px 0; text-align:justify; }}
-
-/* misc */
-.stDownloadButton button {{ border-radius:8px; font-weight:600; }}
-div[data-testid="stPlotlyChart"] {{ border:1px solid {LINE}; border-radius:10px; padding:6px; }}
-.login {{ max-width:440px; margin: 8vh auto 0 auto; padding:32px; border:1px solid {LINE}; border-radius:12px; }}
-</style>
+/* ===== login ===== */
+.login {{ max-width:440px; margin: 10vh auto 0 auto; padding:30px; background:#fff; border:1px solid {LINE}; border-radius:18px; text-align:center; }}
+.login .name {{ font-family:{DISPLAY_STACK} !important; font-weight:800; font-size:24px; color:{INK}; margin-top:10px; }}
+.login .name span {{ color:{RED}; }}
 """
+
+# Streamlit's markdown ends an HTML block at the first blank line, so the style block must not contain any.
+CSS = "<style>\n" + "\n".join(line for line in _CSS.splitlines() if line.strip()) + "\n</style>"
 
 # ======================================================================
 # streamlit_app.py
@@ -1117,6 +1148,18 @@ PAGE_SIZE = 25
 CONTACT = "mailto:sales@example.com"     # change to your sales address
 PAGES = ["Live News", "RFPs & Tenders", "Regulation", "Deals & PPAs", "Analytics", "Newspaper", "Sources"]
 TECHS = ["Solar", "BESS", "Wind", "Data Center", "Grid", "Hydrogen"]
+PAGE_INTRO = {
+    "Live News": ("Live market intelligence", "Every Solar, Storage, Wind and Data Center headline from {n} sources, "
+                  "tagged by technology, market and project size, and refreshed every 10 minutes."),
+    "RFPs & Tenders": ("RFP & tender pipeline", "Utility RFPs, SECI and NTPC tenders, auctions and EOIs, with disclosed "
+                       "capacity and bid deadlines where published."),
+    "Regulation": ("Market regulation", "FERC, CERC, MNRE, state PUCs, Ofgem and the EU: the rules that move "
+                   "interconnection, tariffs and procurement."),
+    "Deals & PPAs": ("Deals & PPAs", "M&A, project finance, offtake agreements and construction milestones."),
+    "Analytics": ("Market analytics", "Where activity is concentrating, by technology, market and time."),
+    "Newspaper": ("The Energy Daily", "Today's energy news, typeset as a print-ready broadsheet you can download and share."),
+    "Sources": ("Source health", "Every feed Sunstripe Intel watches and how it is performing right now."),
+}
 WINDOWS = {"Last 24 hours": 1, "Last 3 days": 3, "Last 7 days": 7, "Last 30 days": 30, "Last 90 days": 90, "All history": 3650}
 
 st.set_page_config(page_title=f"{BRAND} {BRAND_SUFFIX}", page_icon="⚡", layout="wide", initial_sidebar_state="expanded")
@@ -1137,9 +1180,9 @@ def gate() -> bool:
         return True
     if st.session_state.get("authed"):
         return True
-    st.markdown(f'<div class="login"><div class="brandrow"><div class="logo">{LOGO}</div>'
-                f'<div class="name">{BRAND} {BRAND_SUFFIX}</div></div>'
-                f'<p style="margin:14px 0 0 0">Sign in to your subscription.</p></div>', unsafe_allow_html=True)
+    st.markdown(f'<div class="login">{LOGO}<div class="name">{BRAND} <span>{BRAND_SUFFIX}</span></div>'
+                f'<p style="margin:6px 0 0 0;color:#6B6F76">Sign in with your Sunstripe account.</p></div>',
+                unsafe_allow_html=True)
     _, mid, _ = st.columns([1, 1.1, 1])
     with mid.form("login"):
         user = st.text_input("Email") if users else None
@@ -1208,46 +1251,48 @@ def cap_label(r):
 
 
 # ================================================================== header
-def strip(frame):
-    if frame.empty:
-        return
-    items = "".join(
-        f'<a href="{esc(r.link)}" target="_blank"><b style="color:{SECTOR_COLORS.get(r.sectors[0], INK)}">'
-        f'{esc(r.sectors[0].upper())}</b>{esc(r.title[:95])}<span style="color:#9CA3AF">{ago(r.published)}</span></a>'
-        for r in frame.head(30).itertuples())
-    st.markdown(f'<div class="strip"><div class="track">{items}{items}</div></div>', unsafe_allow_html=True)
-
-
-strip(df_all)
-
-
 @st.fragment(run_every=60)
 def masthead():
     age = time.time() - loaded_at
     if age > REFRESH_SEC + 5:
         st.rerun(scope="app")
     ok = sum(s["ok"] for s in statuses)
-    who = esc(st.session_state.get("user", "Sign in"))
-    st.markdown(f'<div class="mast"><div class="l"><span class="dot"></span>LIVE · {int(age // 60)} min ago · '
-                f'{ok}/{len(statuses)} sources</div><div class="t">{BRAND} {BRAND_SUFFIX}</div>'
-                f'<div class="r"><span>{who}</span><a class="sub" href="{CONTACT}">Subscribe</a></div></div>',
-                unsafe_allow_html=True)
+    who = esc(st.session_state.get("user", ""))
+    st.markdown(f'<div class="mast"><div class="brand">{LOGO}<div><div class="name">{BRAND} <span>{BRAND_SUFFIX}</span></div>'
+                f'<div class="tagl">Energy market intelligence</div></div></div>'
+                f'<div class="live"><span class="dot"></span>Live · updated {int(age // 60)} min ago · {ok}/{len(statuses)} sources</div>'
+                f'<div class="r">{f"<span class=who>{who}</span>" if who else ""}<a class="sub" href="{CONTACT}">Subscribe</a></div>'
+                f'</div><div class="sunline"></div>', unsafe_allow_html=True)
 
 
 masthead()
 with st.container(key="navbar"):
     page = st.radio("Section", PAGES, horizontal=True, label_visibility="collapsed", key="page")
 
+
+def strip(frame):
+    if frame.empty:
+        return
+    items = "".join(
+        f'<a href="{esc(r.link)}" target="_blank"><i style="background:{SECTOR_COLORS.get(r.sectors[0], RED)}"></i>'
+        f'{esc(r.title[:100])}<em>{ago(r.published)}</em></a>' for r in frame.head(30).itertuples())
+    st.markdown(f'<div class="strip"><div class="lbl"><span class="dot" style="background:#fff"></span>LATEST</div>'
+                f'<div class="vp"><div class="track">{items}{items}</div></div></div>', unsafe_allow_html=True)
+
+
 with st.container(key="appbar"):
-    a1, a2, a3, a4 = st.columns([1.35, 2.6, 2.3, 1.05], vertical_alignment="center")
-    a1.markdown(f'<div class="brandrow"><div class="logo">{LOGO}</div><div class="name">{BRAND} {BRAND_SUFFIX}</div></div>',
-                unsafe_allow_html=True)
-    q = a2.text_input("Search", placeholder="Search utility, RFP, company or market…", label_visibility="collapsed")
+    a2, a3, a4 = st.columns([3, 2.1, 1.05], vertical_alignment="center")
+    q = a2.text_input("Search", placeholder="🔍  Search companies, utilities, tenders or markets…", label_visibility="collapsed")
     status = None
     if page == "RFPs & Tenders":
         status = a3.radio("Status", ["Open", "Closing ≤14d", "Closed", "All"], horizontal=True,
                           label_visibility="collapsed", key="status")
     export_slot = a4.empty()
+
+strip(df_all)
+_title, _sub = PAGE_INTRO[page]
+st.markdown(f'<div class="hero"><div><div class="eyebrow">● {esc(page)}</div><h1>{esc(_title)}</h1>'
+            f'<p>{esc(_sub.format(n=len(SOURCES)))}</p></div><div class="art">{SUN_ART}</div></div>', unsafe_allow_html=True)
 
 
 # ================================================================== sidebar: Refine results
@@ -1256,8 +1301,9 @@ def win_count(days):
 
 
 with st.sidebar:
-    st.markdown('<div class="refine">Refine results</div>', unsafe_allow_html=True)
-    st.markdown('<div class="sec" style="border-top:none;padding-top:0">Timing</div>', unsafe_allow_html=True)
+    st.markdown('<div class="refine">Refine results</div><div class="refine-sub">Filters apply to every tab.</div>',
+                unsafe_allow_html=True)
+    st.markdown('<div class="sec">Timing</div>', unsafe_allow_html=True)
     window = st.radio("Timing", list(WINDOWS), index=2, label_visibility="collapsed",
                       format_func=lambda k: f"{k}  {win_count(WINDOWS[k])}")
     base_w = df_all[df_all["published"] >= now - pd.Timedelta(days=WINDOWS[window])] if not df_all.empty else df_all
@@ -1318,7 +1364,7 @@ def of_type(*types):
 
 # ================================================================== components
 def kpis(items):
-    cells = "".join(f'<div><div class="v{" red" if red else ""}">{v}</div><div class="k">{k}</div></div>' for v, k, red in items)
+    cells = "".join(f'<div class="{"hot" if red else ""}"><div class="k">{k}</div><div class="v">{v}</div></div>' for v, k, red in items)
     st.markdown(f'<div class="kpis">{cells}</div>', unsafe_allow_html=True)
 
 
@@ -1328,7 +1374,7 @@ def hbars(title, items):
     top = max(v for _, v, _ in items) or 1
     rows = "".join(
         f'<div class="hb"><span class="lab" title="{esc(lab)}">{esc(lab)}</span><div class="trk"><i style="width:{v / top * 100:.0f}%;'
-        f'background:{RED if i == 0 else INK}"></i></div><span class="val">{disp}</span></div>'
+        f'background:{"linear-gradient(90deg,#FF7A2F,#E5372B)" if i == 0 else "#3F3F46"}"></i></div><span class="val">{disp}</span></div>'
         for i, (lab, v, disp) in enumerate(items))
     return f"<div><h6>{title}</h6>{rows}</div>"
 
@@ -1362,7 +1408,7 @@ def market_gw(frame, n=5):
         return []
     x = frame[["countries", "size_mw"]].explode("countries").groupby("countries")["size_mw"].sum().div(1000)
     x = x[(x > 0) & (x.index != "Global")].sort_values(ascending=False).head(n)
-    return [(k, float(v), f"{v:,.1f}G") for k, v in x.items()]
+    return [(k, float(v), f"{v:,.1f}".removesuffix(".0") + " GW") for k, v in x.items()]
 
 
 def by_day(frame, days=7):
@@ -1379,7 +1425,8 @@ def overview(left, mid, right):
 
 
 def tags(r):
-    t = "".join(f'<span class="tag"><i style="background:{SECTOR_COLORS.get(s, "#999")}"></i>{esc(s)}</span>' for s in r["sectors"])
+    t = "".join(f'<span class="tag" style="background:{SECTOR_COLORS.get(s, "#999")}14;color:{SECTOR_COLORS.get(s, "#999")}">'
+                f'{esc(s)}</span>' for s in r["sectors"])
     return t
 
 
@@ -1415,9 +1462,11 @@ def news_table(frame, key, mode="news"):
             last = f'<div class="cap">{cap_label(r)}</div>'
         else:
             first = f'<div class="dl">{r["published"]:%b %d}</div><div class="sm">{r["published"]:%H:%M} UTC</div>'
-            last = f'<span class="kick" style="color:{TYPE_COLORS.get(r["type"], INK)}">{esc(r["type"])}</span>'
+            tc = TYPE_COLORS.get(r["type"], INK)
+            last = f'<span class="kick" style="background:{tc}12;color:{tc}">{esc(r["type"])}</span>'
         body.append(f"<tr><td>{first}</td><td>{title}</td><td>{tags(r)}</td><td>{market}</td><td>{last}</td></tr>")
-    st.markdown(f'<table class="ptable"><thead>{head}</thead><tbody>{"".join(body)}</tbody></table>', unsafe_allow_html=True)
+    st.markdown(f'<div class="tcard"><table class="ptable"><thead>{head}</thead><tbody>{"".join(body)}</tbody></table></div>',
+                unsafe_allow_html=True)
     if pages > 1:
         c1, c2 = st.columns([5, 1], vertical_alignment="center")
         c1.caption(f"Showing {(pg - 1) * PAGE_SIZE + 1}–{min(pg * PAGE_SIZE, len(frame))} of {len(frame):,}")
@@ -1489,7 +1538,8 @@ def top_stories(frame):
     for i, (_, r) in enumerate(top.iterrows()):
         big = f'<div class="big">{cap_label(r)}</div>' if r["size_mw"] > 0 else ""
         summ = f"<p>{esc(trim(r['summary'], 260))}</p>" if i == 0 and isinstance(r["summary"], str) else ""
-        cells.append(f'<div class="{"lead" if i == 0 else "side"}"><span class="kick" style="color:{RED}">'
+        kc = "#FFB547" if i == 0 else RED
+        cells.append(f'<div class="{"lead" if i == 0 else "side"}"><span class="kick" style="background:{kc}22;color:{kc}">'
                      f'{esc(r["type"])} · {esc(r["sectors"][0])}</span><a href="{esc(r["link"])}" target="_blank">'
                      f'{esc(r["title"])}</a>{summ}{big}<div class="m">{esc(str(r["publisher"]))} · '
                      f'{esc(", ".join(r["countries"][:2]))} · {ago(r["published"])}</div></div>')
@@ -1645,8 +1695,7 @@ elif page == "Newspaper":
                 "Europe Edition": ["Europe"], "Asia-Pacific Edition": ["East Asia", "Southeast Asia", "Oceania"],
                 "Middle East & Africa Edition": ["Middle East", "Africa", "Central Asia"]}
     PERIODS = {"Last 24 hours": 1, "Last 48 hours": 2, "Last 7 days": 7}
-    heading(f"The {BRAND} Energy Daily", "A broadsheet of the latest Solar, Storage, Wind and Data Center news, "
-                                         "tenders and regulation — ready to download, print or forward")
+    heading("Build today's edition", "Pick an edition and period. The PDF updates automatically as new stories arrive.")
     e1, e2, e3, e4 = st.columns([1.3, 1, 1, 1.2], vertical_alignment="bottom")
     edition = e1.selectbox("Edition", list(EDITIONS))
     period = e2.selectbox("Covering", list(PERIODS))
@@ -1688,7 +1737,7 @@ elif page == "Newspaper":
                    "every headline links to the original article.")
 
 elif page == "Sources":
-    heading("Source health", f"{sum(s['ok'] for s in statuses)}/{len(statuses)} sources online · last fetch "
+    heading("Feed status", f"{sum(s['ok'] for s in statuses)}/{len(statuses)} sources online · last fetch "
                              f"{datetime.fromtimestamp(loaded_at, tz=timezone.utc):%d %b %Y %H:%M} UTC · "
                              f"archive holds {len(df_all):,} de-duplicated items")
     health = pd.DataFrame(statuses).sort_values(["ok", "source"])
